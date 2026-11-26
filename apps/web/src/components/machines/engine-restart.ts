@@ -15,6 +15,16 @@ export function supportsEngineRestart(engine: Pick<EngineSummary, 'capabilities'
 export const ENGINE_RESTART_NOTE =
   '换掉 trine 的 Codex 进程并重新读取登录；这台机器上的 Codex 常驻 daemon（本机 Codex 终端用的那个）在运行时一并重启。换账号或重新登录后仍然报未授权时用。';
 
+/** 只有 Codex 有本机常驻 daemon，其他引擎只换 trine 自己的进程 */
+export function engineHasDaemon(engineId: string): boolean {
+  return engineId === 'codex';
+}
+
+export function engineRestartNote(engineId: string, engineName: string): string {
+  if (engineHasDaemon(engineId)) return ENGINE_RESTART_NOTE;
+  return `换掉 trine 的 ${engineName} 进程并重新读取登录和配置；不影响机器终端里正在用的 ${engineName}。重新登录、换 API key 或改了配置后仍然报错时用。`;
+}
+
 export interface EngineRestartSummary {
   tone: 'success' | 'info' | 'error';
   title: string;

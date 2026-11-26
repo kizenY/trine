@@ -213,6 +213,37 @@ Codex 的子 agent 是独立 thread，通知和审批走同一个连接，但不
 **集成。** Codex 走 `codex app-server`（stdio JSON-RPC）：它有双向审批、历史和限额接口；Codex SDK 与 `codex exec --json` 没有
 审批。ACP 暂不用：它只覆盖各家的公共部分，用它会让 Claude 现有的回退、用量等能力退化。将来可作为另一种引擎接入。
 
+## D21 · Gemini 引擎：Antigravity CLI 的 ACP
+
+Gemini 作为第三个引擎接入（agent 0.32.0），走 Antigravity CLI 的 `agy acp`（Agent Client Protocol，stdio JSON-RPC 2.0）；旧的
+Gemini CLI 已被 agy 取代，不再适配。交互框架沿用 D20，没有新增协议字段；router 的引擎分派从按 Codex 写死改成一张「引擎 id → 引擎、
+默认模型、模式校验」的表，manager 仍只认一个外部会话目录，由 app 把 Codex、Gemini 的目录合起来。
+
+**集成。** agy 的 ACP 能力齐全（1.5.18 实测）：`session/new`、`resume`（不重放）、`load`（应答前重放完历史）、`list`、`close`、`cancel`，
+`set_mode`、`set_config_option`（模型、思考强度），审批走 `session/request_permission`，用量、标题、配置变化都经 `session/update` 推来。
+D20 不用 ACP 是因为 Claude 会退化；agy 本来就只有这一种结构化接口，没有这个顾虑。
+
+**进程。** 三个 agy 进程，惰性启动、空闲退出，都带 `--process-per-session`：agy 进程会缓存会话，同一进程 close 再 load 读到的仍是旧内容，
+终端里改过的会话续接时就会拿旧状态往下写；每个会话一个 worker，关掉就丢掉缓存。主进程承载活跃会话；读列表、历史、模型目录在单独的
+reader 进程里做，因为在同一进程里 load 一个正在跑的会话，重放会和这一轮的实时更新混在一起。第三个进程带 `--dangerously-skip-permissions`，
+承载「完全访问」的会话：ACP 的模式只有 default / accept-edits / auto / plan，跳过审批只能整个进程开。换进这一档或从这一档换出时，
+在下一轮开始前先在旧进程 close、再到新进程 resume，进行中的那一轮不受影响。
+
+**一轮。** `session/prompt` 挂到整轮结束（含后台任务）才应答，所以 ACP 客户端的超时按调用给，prompt 不设超时。文本块没有消息 id，
+agent 自己分段：工具调用前后各算一条回复，思考只显示「思考中」，与 Claude 一致。
+
+**目录与历史。** 列表用 `session/list`。历史在 reader 里 `session/load` 收集重放、再 `session/close`。agy 的会话存成 SQLite + protobuf，
+不直接解析。重放里没有时间戳和消息 id，时间统一用会话的更新时间，id 按位置合成。
+
+**模型与强度。** agy 的 `model` 配置项给型号，`availableModels` 给「型号-强度」的组合；trine 按型号列模型，按组合得出每个型号能选的强度，
+用 `set_config_option` 分别设置。
+
+**权限。** 新会话默认「完全访问」，与 Claude、Codex 的默认一致，可在设置里改。明确给了不认识的模式就拒绝，不悄悄放宽；模式切换失败时
+回到 agy 确认在用的模式，下一轮因此切不上时不发这一轮。续接终端里开的会话时不改它的模式，如实回报。
+
+**不做（首版）。** 改名、删除（agy 没有接口）、回退、压缩按钮、限额、更新与版本检查、子 agent 卡。登录不代管：认证失败时引擎卡显示原因，
+在机器上运行 `agy` 登录后用「重启 Gemini 进程」重新读取。
+
 ## 开放问题
 
 - 可操作的设备撤销与恢复界面。

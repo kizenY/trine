@@ -289,9 +289,23 @@ export interface RouterCodexEngine {
   }>;
 }
 
+/** Claude 之外的一个引擎（router 只按这张表分派，不按具体引擎写死） */
+export interface RouterEngineEntry {
+  id: string;
+  /** 报错文案里的名字 */
+  label: string;
+  /** 不知道会话模型时用的值 */
+  defaultModel: string;
+  /** 这个引擎认识的权限模式；明确给了却不认识就拒绝，不悄悄放宽 */
+  isMode(mode: string): boolean;
+  engine: RouterCodexEngine;
+}
+
 export interface RouterDeps {
-  /** Codex 引擎；不给 = 只有 Claude */
+  /** Codex 引擎；不给 = 没有 Codex */
   codexEngine?: RouterCodexEngine | undefined;
+  /** 其他引擎（Gemini 等） */
+  engines?: readonly RouterEngineEntry[] | undefined;
   manager: SessionManager;
   emitter: EventEmitter;
   state: AgentState;
@@ -413,8 +427,21 @@ export class Router {
   /** 扩展服务：app 在构造后接上（它要用 extHost()） */
   #extensions: ExtensionService | undefined = undefined;
 
+  /** Claude 之外的引擎：id → 引擎（Codex 来自 codexEngine，其余来自 engines） */
+  readonly #engines = new Map<string, RouterEngineEntry>();
+
   constructor(deps: RouterDeps) {
     this.#deps = deps;
+    if (deps.codexEngine !== undefined) {
+      this.#engines.set(CODEX_ENGINE_ID, {
+        id: CODEX_ENGINE_ID,
+        label: 'Codex',
+        defaultModel: CODEX_DEFAULT_MODEL,
+        isMode: isCodexMode,
+        engine: deps.codexEngine,
+      });
+    }
+    for (const entry of deps.engines ?? []) this.#engines.set(entry.id, entry);
     this.#now = deps.now ?? (() => Date.now());
     this.#log = deps.log ?? (() => {});
     this.#setTimeout = deps.setTimeoutImpl ?? ((fn, ms) => setTimeout(fn, ms));
@@ -942,11 +969,11 @@ export class Router {
   }
 
   async #historyItems(sessionId: string): Promise<HistoryItem[]> {
-    const engine = this.#deps.codexEngine;
-    if (engine !== undefined && (await this.#isCodexSession(sessionId))) {
+    const entry = await this.#engineOf(sessionId);
+    if (entry !== undefined) {
       // 还没发过消息的 thread 没落盘，没有历史可读
       if (this.#deps.state.sessionParams(sessionId)?.started === false) return [];
-      return engine.history(sessionId);
+      return entry.engine.history(sessionId);
     }
     const live = this.#deps.manager.get(sessionId);
     const pending =
@@ -967,21 +994,25 @@ export class Router {
   }
 
   /**
-   * 这个会话属于 Codex 吗。本机记过的直接看记录；问不到（app-server 不可用）按不是处理，
-   * 请求接着走 Claude 那条路，结果是「会话不存在」，不会误操作。
+   * 这个会话属于哪个非 Claude 引擎（undefined = Claude 或不认识）。本机记过的直接看记录；
+   * 问不到（引擎进程不可用）按不是处理，请求接着走 Claude 那条路，结果是「会话不存在」，
+   * 不会误操作。
    */
-  async #isCodexSession(sessionId: string): Promise<boolean> {
-    const engine = this.#deps.codexEngine;
-    if (engine === undefined) return false;
+  async #engineOf(sessionId: string): Promise<RouterEngineEntry | undefined> {
+    if (this.#engines.size === 0) return undefined;
     const params = this.#deps.state.sessionParams(sessionId);
-    if (params !== undefined) return params.engine === CODEX_ENGINE_ID;
+    if (params !== undefined) return params.engine === undefined ? undefined : this.#engines.get(params.engine);
     const known = this.#deps.manager.metaOf(sessionId)?.engine;
-    if (known !== undefined) return known === CODEX_ENGINE_ID;
-    if (this.#deps.manager.has(sessionId)) return false;
-    return engine.owns(sessionId).catch((err: unknown) => {
-      this.#log(`[router] 查询引擎会话失败 session=${sessionId}: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
-    });
+    if (known !== undefined) return this.#engines.get(known);
+    if (this.#deps.manager.has(sessionId)) return undefined;
+    for (const entry of this.#engines.values()) {
+      const owned = await entry.engine.owns(sessionId).catch((err: unknown) => {
+        this.#log(`[router] 查询引擎会话失败 engine=${entry.id} session=${sessionId}: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      });
+      if (owned) return entry;
+    }
+    return undefined;
   }
 
   /** 附件按需重新上传（见文件头），结果只发给请求方 */
@@ -1250,12 +1281,12 @@ export class Router {
    */
   async #commands(sessionId: string, reqId: string, sender: Recipient): Promise<void> {
     // 先问归属：外部 Codex 会话的 cwd 要查过才在 manager 里
-    const isCodex = await this.#isCodexSession(sessionId);
+    const entry = await this.#engineOf(sessionId);
     const known = this.#deps.state.sessionParams(sessionId)?.cwd ?? this.#deps.manager.metaOf(sessionId)?.cwd;
     const cwd = known === undefined || known === '' ? this.#deps.cwdStore.snapshot().defaultCwd : known;
     // Codex 的清单来自它自己（skills + 压缩）；探测会起 claude，也不该拿 Claude 的命令充数
-    if (isCodex) {
-      const slashCommands = (await this.#deps.codexEngine?.slashCommands?.(cwd)) ?? [];
+    if (entry !== undefined) {
+      const slashCommands = (await entry.engine.slashCommands?.(cwd)) ?? [];
       this.#deps.emitter.emit({ type: 'session.commands.response', reqId, slashCommands }, sessionId, {
         to: sender.deviceId,
       });
@@ -1353,8 +1384,9 @@ export class Router {
       const changed = manager.metaOf(sessionId);
       if (changed !== undefined) this.#emitMachine({ type: 'session.updated', session: changed });
       // skills 随目录变；client 有清单就不再拉，所以主动推新的
-      if (await this.#isCodexSession(sessionId)) {
-        const slashCommands = (await this.#deps.codexEngine?.slashCommands?.(cwd)) ?? [];
+      const entry = await this.#engineOf(sessionId);
+      if (entry !== undefined) {
+        const slashCommands = (await entry.engine.slashCommands?.(cwd)) ?? [];
         this.#emitSession(sessionId, { type: 'session.capabilities', slashCommands, models: [], mcpServers: [] });
       }
       return;
@@ -1430,7 +1462,7 @@ export class Router {
 
   async #resume(sessionId: string): Promise<EngineSession | undefined> {
     // 让目录记住它：下面的 #lookupParams 经 metaOf 拿到引擎。thread 没加载，不占名额
-    await this.#isCodexSession(sessionId);
+    await this.#engineOf(sessionId);
     let params: SessionParams | undefined;
     try {
       params = await this.#lookupParams(sessionId);
@@ -1450,7 +1482,7 @@ export class Router {
     // 也要带进 params，否则走到 Claude 的工厂
     const known = this.#deps.manager.metaOf(sessionId);
     const engineId = params?.engine ?? known?.engine;
-    if (engineId !== undefined && (engineId !== CODEX_ENGINE_ID || this.#deps.codexEngine === undefined)) {
+    if (engineId !== undefined && !this.#engines.has(engineId)) {
       this.#emitMachine({ type: 'error.fatal', kind: 'config', message: `这台机器不支持引擎 ${engineId}` });
       return undefined;
     }
@@ -1458,7 +1490,7 @@ export class Router {
       params = {
         ...params,
         engine: engineId,
-        model: known?.model || CODEX_DEFAULT_MODEL,
+        model: known?.model || this.#engines.get(engineId)!.defaultModel,
         ...(known?.engineMode === undefined ? {} : { engineMode: known.engineMode }),
       };
     }
@@ -1507,7 +1539,7 @@ export class Router {
     if (local !== undefined) return local;
     const meta = this.#deps.manager.metaOf(sessionId);
     if (meta !== undefined) {
-      const fallbackModel = meta.engine === undefined ? this.#deps.defaultModel : CODEX_DEFAULT_MODEL;
+      const fallbackModel = meta.engine === undefined ? this.#deps.defaultModel : (this.#engines.get(meta.engine)?.defaultModel ?? '');
       return {
         cwd: meta.cwd,
         model: meta.model || fallbackModel,
@@ -1591,7 +1623,7 @@ export class Router {
     const { manager, cwdStore } = this.#deps;
     switch (event.type) {
       case 'session.create': {
-        const codex = event.engine === CODEX_ENGINE_ID ? this.#deps.codexEngine : undefined;
+        const codex = event.engine === undefined ? undefined : this.#engines.get(event.engine);
         if (event.engine !== undefined && event.engine !== CLAUDE_ENGINE_ID && codex === undefined) {
           this.#emitMachine({ type: 'error.fatal', kind: 'config', message: `这台机器不支持引擎 ${event.engine}` });
           return;
@@ -1601,7 +1633,7 @@ export class Router {
           sessionId =
             codex === undefined
               ? await this.#createSession(event.cwd, event.model, event.permissionMode, event.effort)
-              : await this.#createCodexSession(codex, event.cwd, event.model, event.engineMode, event.effort);
+              : await this.#createEngineSession(codex, event.cwd, event.model, event.engineMode, event.effort);
         } catch (err) {
           if (err instanceof ConcurrencyLimitError) {
             this.#emitMachine({ type: 'error.fatal', kind: 'config', message: err.message });
@@ -1609,7 +1641,7 @@ export class Router {
           }
           if (codex !== undefined) {
             const message = err instanceof Error ? err.message : String(err);
-            this.#emitMachine({ type: 'error.fatal', kind: 'other', message: `新建 Codex 会话失败：${message}`.slice(0, 300) });
+            this.#emitMachine({ type: 'error.fatal', kind: 'other', message: `新建 ${codex.label} 会话失败：${message}`.slice(0, 300) });
             return;
           }
           throw err;
@@ -1782,23 +1814,23 @@ export class Router {
     return sessionId;
   }
 
-  /** Codex 的 thread id 只能由它生成，所以要先 thread/start，再把会话挂上去 */
-  async #createCodexSession(
-    codex: RouterCodexEngine,
+  /** Codex / Gemini 的会话 id 只能由引擎生成，所以要先让引擎建好（thread/start、session/new），再把会话挂上去 */
+  async #createEngineSession(
+    entry: RouterEngineEntry,
     cwd: string,
     model: string,
     engineMode: string | undefined,
     effort: string | undefined,
   ): Promise<string> {
     // 引擎对不认识的模式会退回默认（完全访问）：明确给了却不认识就拒绝，不悄悄放宽
-    if (engineMode !== undefined && !isCodexMode(engineMode)) throw new Error(`Codex 不认识权限模式 ${engineMode}`);
+    if (engineMode !== undefined && !entry.isMode(engineMode)) throw new Error(`${entry.label} 不认识权限模式 ${engineMode}`);
     await this.#deps.manager.makeRoom();
-    const started = await codex.startThread({ cwd, model, engineMode });
+    const started = await entry.engine.startThread({ cwd, model, engineMode });
     const params: SessionParams = {
       cwd,
-      model: started.model === '' ? CODEX_DEFAULT_MODEL : started.model,
+      model: started.model === '' ? entry.defaultModel : started.model,
       permissionMode: started.permissionMode,
-      engine: CODEX_ENGINE_ID,
+      engine: entry.id,
       engineMode: started.engineMode,
       ...(effort === undefined ? {} : { effort }),
       started: false,
@@ -1808,7 +1840,7 @@ export class Router {
       cwd,
       model: params.model,
       permissionMode: params.permissionMode,
-      engine: CODEX_ENGINE_ID,
+      engine: entry.id,
       engineMode: started.engineMode,
       ...(effort === undefined ? {} : { effort }),
     });
@@ -1951,14 +1983,14 @@ export class Router {
         const sessionId = await this.#onChain(MACHINE_CHAIN, async () => {
           args.precheck?.();
           // 用户在确认框里可能换了引擎（ext.action.commit.edits）
-          const codex = args.engine === CODEX_ENGINE_ID ? deps.codexEngine : undefined;
+          const codex = args.engine === undefined ? undefined : this.#engines.get(args.engine);
           if (args.engine !== undefined && args.engine !== CLAUDE_ENGINE_ID && codex === undefined) {
             throw new Error(`这台机器不支持引擎 ${args.engine}`);
           }
           const sid =
             codex === undefined
               ? await this.#createSession(args.cwd, args.model, args.permissionMode, args.effort)
-              : await this.#createCodexSession(codex, args.cwd, args.model, args.engineMode, args.effort);
+              : await this.#createEngineSession(codex, args.cwd, args.model, args.engineMode, args.effort);
           if (args.title !== undefined && args.title.trim() !== '') {
             await deps.flags.setPendingTitle(sid, args.title.trim().slice(0, 200), this.#now()).catch(() => {});
           }

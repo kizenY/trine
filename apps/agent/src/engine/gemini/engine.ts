@@ -1,0 +1,574 @@
+/**
+ * Gemini 引擎（Antigravity CLI，`agy acp`；DECISIONS D21）。
+ *
+ * 三个 agy 进程，都带 `--process-per-session`（每个会话一个 worker，关掉即丢缓存，见 acp.ts），惰性启动、
+ * 空闲退出：
+ * - main：活跃会话（完全访问以外的档位）；
+ * - full：完全访问档位的会话（`--dangerously-skip-permissions`，ACP 没有这一档）；
+ * - reader：列会话（session/list）、读历史（session/load 重放后 session/close）、取模型目录。
+ *   读历史不在 main 里做：同一会话在一个进程里 load，重放会和正在跑的那一轮的更新混在一起。
+ */
+import { homedir } from 'node:os';
+import type { EngineModel, EngineSummary, HistoryItem, PermissionMode, SessionMeta, SlashCommand } from '@trine/core';
+import type { CreateSessionArgs } from '../../bridge/manager.ts';
+import { AcpClient, AcpError, type AcpCallOptions, type AcpClientOptions, type SpawnAcp } from './acp.ts';
+import { replayToHistory } from './history.ts';
+import { GEMINI_DEFAULT_MODEL, GEMINI_ENGINE_ID } from './ids.ts';
+import { acpModeOf, DEFAULT_GEMINI_MODE, GEMINI_MODES, isGeminiMode, legacyFromMode, processOf, type GeminiProcess } from './modes.ts';
+import {
+  configValue,
+  errorKindOf,
+  GeminiSession,
+  SESSION_NOT_FOUND,
+  type ErrorKind,
+  type GeminiSessionClient,
+  type GeminiSessionEvents,
+} from './session.ts';
+
+export { GEMINI_ENGINE_ID };
+
+type Rec = Record<string, unknown>;
+
+function isRecord(value: unknown): value is Rec {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function str(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+const NEW_SESSION_TIMEOUT_MS = 120_000;
+const HISTORY_TIMEOUT_MS = 120_000;
+const LIST_PAGE_MAX = 20;
+/** 列表的等待上限：agy 卡住也不能拖住整个列表 */
+const LIST_WAIT_MS = 3_000;
+/** owns() 查不到时，这么久内不再为它重新列会话 */
+const NOT_OWNED_TTL_MS = 60_000;
+/** reader 进程用完很快退出 */
+const READER_IDLE_MS = 60_000;
+/** 思考强度的排序（agy 的模型 id 是「型号-强度」） */
+const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+export type GeminiProcessName = GeminiProcess | 'reader';
+
+/**
+ * 模型目录：model 配置项的选项是型号（如 gemini-4-neon），availableModels 是「型号-强度」的组合
+ * （gemini-4-neon-high），由此得出每个型号能选的强度。当前型号的默认强度取 thought_level 的当前值，
+ * 其他型号优先 high
+ */
+export function modelsFrom(response: unknown): EngineModel[] {
+  const configs = isRecord(response) && Array.isArray(response['configOptions']) ? response['configOptions'] : [];
+  const modelConfig = configs.find((c) => isRecord(c) && c['id'] === 'model');
+  const families = isRecord(modelConfig) && Array.isArray(modelConfig['options']) ? modelConfig['options'] : [];
+  const current = configValue(response, 'model');
+  const currentEffort = configValue(response, 'thought_level');
+  const modelsBlock = isRecord(response) ? response['models'] : undefined;
+  const combos = isRecord(modelsBlock) && Array.isArray(modelsBlock['availableModels']) ? modelsBlock['availableModels'] : [];
+  const comboIds = combos.map((m) => (isRecord(m) ? str(m['modelId']) : undefined)).filter((m): m is string => m !== undefined);
+  const out: EngineModel[] = [];
+  for (const raw of families) {
+    if (!isRecord(raw)) continue;
+    const id = str(raw['value']);
+    if (id === undefined || id.length > 128) continue;
+    const efforts = comboIds
+      .filter((c) => c.startsWith(`${id}-`))
+      .map((c) => c.slice(id.length + 1))
+      .filter((e) => EFFORT_ORDER.includes(e))
+      .sort((a, b) => EFFORT_ORDER.indexOf(a) - EFFORT_ORDER.indexOf(b));
+    const unique = [...new Set(efforts)].slice(0, 16);
+    const defaultEffort =
+      unique.length === 0 ? undefined : id === current && currentEffort !== undefined && unique.includes(currentEffort) ? currentEffort : unique.includes('high') ? 'high' : unique.at(-1);
+    out.push({
+      id,
+      label: (str(raw['name']) ?? id).slice(0, 128),
+      ...(unique.length === 0 ? {} : { efforts: unique }),
+      ...(defaultEffort === undefined ? {} : { defaultEffort }),
+      ...(id === current ? { isDefault: true } : {}),
+    });
+  }
+  return out.slice(0, 64);
+}
+
+/** available_commands_update → 斜杠菜单 */
+export function commandsFrom(update: Rec): SlashCommand[] {
+  const list = Array.isArray(update['availableCommands']) ? update['availableCommands'] : [];
+  const out: SlashCommand[] = [];
+  for (const raw of list) {
+    if (!isRecord(raw)) continue;
+    const name = str(raw['name'])?.replace(/^\//, '');
+    if (name === undefined || name.length > 64) continue;
+    const description = str(raw['description']);
+    out.push({ name, ...(description === undefined ? {} : { description: description.slice(0, 300) }), source: 'user' });
+  }
+  return out.slice(0, 200);
+}
+
+/** session/list 的元素 → SessionMeta */
+export function sessionToMeta(raw: unknown): SessionMeta | undefined {
+  if (!isRecord(raw)) return undefined;
+  const sessionId = str(raw['sessionId']);
+  if (sessionId === undefined) return undefined;
+  const updated = str(raw['updatedAt']);
+  const at = updated === undefined ? NaN : Date.parse(updated);
+  const title = str(raw['title']);
+  return {
+    sessionId,
+    title: title ?? '',
+    state: 'idle',
+    lastActivityAt: Number.isFinite(at) ? at : 0,
+    cwd: str(raw['cwd']) ?? '',
+    model: '',
+    permissionMode: 'default',
+    costUsd: 0,
+    engine: GEMINI_ENGINE_ID,
+    ...(title === undefined ? {} : { lastEvent: title }),
+  };
+}
+
+export type GeminiClient = Pick<AcpClient, 'call' | 'notify' | 'dispose'> &
+  Partial<Pick<AcpClient, 'hold' | 'release' | 'restart' | 'agentVersion'>>;
+
+export interface GeminiEngineOptions {
+  /** 每个进程的 spawn；不给的进程用不了（调用时报错） */
+  spawn?: Partial<Record<GeminiProcessName, SpawnAcp>>;
+  /** 直接给客户端（测试） */
+  clients?: Partial<Record<GeminiProcessName, GeminiClient>>;
+  clientVersion?: string;
+  clientOptions?: Pick<AcpClientOptions, 'callTimeoutMs' | 'initTimeoutMs' | 'idleMs' | 'startRetryMs'>;
+  /** `agy --version`（app 启动时探测）；没启动过进程前就靠它显示 */
+  version?: () => Promise<string | undefined>;
+  /** 一个 agy 会话都没有时，取模型目录用的 session/new 的目录；读历史找不到目录时也用它 */
+  catalogCwd?: string;
+  now?: () => number;
+  log?: (line: string) => void;
+  /** summary 变了（登录状态、版本、模型目录）：调用方广播 machine.info */
+  onChange?: () => void;
+}
+
+export class GeminiEngine implements GeminiSessionClient {
+  readonly #clients: Record<GeminiProcessName, GeminiClient>;
+  readonly #sessions = new Map<string, GeminiSessionEvents>();
+  /** 会话 → 加载在哪个进程（持有那个进程，不让它空闲退出） */
+  readonly #loaded = new Map<string, GeminiProcess>();
+  /** reader 里正在读历史的会话 → 收集到的重放 */
+  readonly #collecting = new Map<string, Rec[]>();
+  readonly #reading = new Map<string, Promise<HistoryItem[]>>();
+  readonly #now: () => number;
+  readonly #log: (line: string) => void;
+  readonly #onChange: () => void;
+  readonly #catalogCwd: string;
+  readonly #owned = new Map<string, SessionMeta>();
+  readonly #notOwned = new Map<string, number>();
+  #models: EngineModel[] = [];
+  #commands: SlashCommand[] = [];
+  #unavailableReason: string | undefined;
+  #version: string | undefined;
+  #onTitle: ((sessionId: string, title: string) => void) | undefined;
+  #refreshing: Promise<void> | undefined;
+
+  constructor(options: GeminiEngineOptions) {
+    this.#now = options.now ?? Date.now;
+    this.#log = options.log ?? (() => {});
+    this.#onChange = options.onChange ?? (() => {});
+    this.#catalogCwd = options.catalogCwd ?? homedir();
+    const make = (name: GeminiProcessName): GeminiClient =>
+      options.clients?.[name] ??
+      new AcpClient({
+        spawn:
+          options.spawn?.[name] ??
+          (() => {
+            throw new AcpError('没有 agy 可执行文件');
+          }),
+        clientVersion: options.clientVersion ?? '0',
+        ...options.clientOptions,
+        ...(name === 'reader' ? { idleMs: options.clientOptions?.idleMs ?? READER_IDLE_MS } : {}),
+        now: this.#now,
+        log: this.#log,
+        onNotification: (method, params) => this.#onNotification(name, method, params),
+        onServerRequest: (id, method, params, reply) => this.#onServerRequest(name, id, method, params, reply),
+        onExit: () => this.#onExit(name),
+      });
+    this.#clients = { main: make('main'), full: make('full'), reader: make('reader') };
+    if (options.version !== undefined) {
+      void options.version().then(
+        (version) => {
+          if (version === undefined || this.#version !== undefined) return;
+          this.#version = version.slice(0, 64);
+          this.#onChange();
+        },
+        () => {},
+      );
+    }
+  }
+
+  summary(): EngineSummary {
+    const version = this.#clients.main.agentVersion ?? this.#clients.reader.agentVersion ?? this.#version;
+    return {
+      id: GEMINI_ENGINE_ID,
+      displayName: 'Gemini',
+      ...(version === undefined ? {} : { version }),
+      available: this.#unavailableReason === undefined,
+      ...(this.#unavailableReason === undefined ? {} : { unavailableReason: this.#unavailableReason.slice(0, 300) }),
+      capabilities: { interactive: true, attachments: true, effort: true, restart: true },
+      ...(this.#models.length === 0 ? {} : { models: this.#models }),
+      modes: GEMINI_MODES,
+    };
+  }
+
+  // ---- GeminiSessionClient ----
+
+  call(where: GeminiProcessName, method: string, params: unknown, options?: AcpCallOptions): Promise<unknown> {
+    return this.#clients[where].call(method, params, options);
+  }
+
+  notify(where: GeminiProcessName, method: string, params: unknown): void {
+    this.#clients[where].notify(method, params);
+  }
+
+  attach(sessionId: string, session: GeminiSessionEvents): void {
+    this.#sessions.set(sessionId, session);
+  }
+
+  detach(sessionId: string, session: GeminiSessionEvents): boolean {
+    if (this.#sessions.get(sessionId) !== session) return false;
+    this.#sessions.delete(sessionId);
+    return true;
+  }
+
+  setLoaded(sessionId: string, where: GeminiProcess | undefined): void {
+    const previous = this.#loaded.get(sessionId);
+    if (previous === where) return;
+    if (previous !== undefined) {
+      this.#loaded.delete(sessionId);
+      this.#clients[previous].release?.();
+    }
+    if (where !== undefined) {
+      this.#loaded.set(sessionId, where);
+      this.#clients[where].hold?.();
+    }
+  }
+
+  effortsOf(model: string): { efforts: readonly string[]; defaultEffort?: string | undefined } | undefined {
+    const entry =
+      model === GEMINI_DEFAULT_MODEL || model === '' ? this.#models.find((m) => m.isDefault === true) : this.#models.find((m) => m.id === model);
+    return entry === undefined ? undefined : { efforts: entry.efforts ?? [], defaultEffort: entry.defaultEffort };
+  }
+
+  noteSessionResponse(response: unknown): void {
+    const before = JSON.stringify(this.summary());
+    const models = modelsFrom(response);
+    if (models.length > 0) this.#models = models;
+    // 能建 / 续接会话就说明登录没问题
+    this.#unavailableReason = undefined;
+    if (JSON.stringify(this.summary()) !== before) this.#onChange();
+  }
+
+  noteFailure(message: string, kind: ErrorKind): void {
+    if (kind !== 'auth') return;
+    const reason = `agy 未登录或登录已失效：${message}（在这台机器上运行 agy 登录后，重启 Gemini 进程）`;
+    if (this.#unavailableReason === reason) return;
+    this.#unavailableReason = reason;
+    this.#onChange();
+  }
+
+  #onNotification(where: GeminiProcessName, method: string, params: Rec): void {
+    if (method !== 'session/update') return;
+    const sessionId = str(params['sessionId']);
+    const update = params['update'];
+    if (sessionId === undefined || !isRecord(update)) return;
+    const kind = update['sessionUpdate'];
+    if (kind === 'available_commands_update') {
+      const commands = commandsFrom(update);
+      if (commands.length > 0) this.#commands = commands;
+      return;
+    }
+    if (kind === 'session_info_update') {
+      // reader 读的是存下来的标题；活跃进程只认会话当前所在的那个（评审 低8）
+      const title = str(update['title']);
+      if (title !== undefined && (where === 'reader' || this.#loaded.get(sessionId) === where)) this.#titleChanged(sessionId, title);
+      return;
+    }
+    if (where === 'reader') {
+      this.#collecting.get(sessionId)?.push(update);
+      return;
+    }
+    // 只认会话当前所在进程的更新：换过进程的旧 worker 不该再影响它
+    if (this.#loaded.get(sessionId) !== where) return;
+    this.#sessions.get(sessionId)?.onUpdate(update);
+  }
+
+  #titleChanged(sessionId: string, title: string): void {
+    const meta = this.#owned.get(sessionId);
+    if (meta !== undefined && meta.title === title) return;
+    if (meta !== undefined) this.#owned.set(sessionId, { ...meta, title, lastEvent: title });
+    this.#onTitle?.(sessionId, title);
+  }
+
+  #onServerRequest(where: GeminiProcessName, id: unknown, method: string, params: Rec, reply: (result: unknown) => void): boolean {
+    const sessionId = str(params['sessionId']);
+    if (sessionId === undefined) return false;
+    if (where === 'reader') {
+      // 读历史时不该有审批；万一有，不批
+      if (method === 'session/request_permission') {
+        reply({ outcome: { outcome: 'cancelled' } });
+        return true;
+      }
+      return false;
+    }
+    if (this.#loaded.get(sessionId) !== where) return false;
+    return this.#sessions.get(sessionId)?.onServerRequest(id, method, params, reply) ?? false;
+  }
+
+  #onExit(where: GeminiProcessName): void {
+    if (where === 'reader') return;
+    for (const [sessionId, loadedIn] of [...this.#loaded]) {
+      if (loadedIn !== where) continue;
+      // 进程已经没了：持有计数随之清掉（release 对已停的进程无害）
+      this.setLoaded(sessionId, undefined);
+      this.#sessions.get(sessionId)?.onExit(where);
+    }
+  }
+
+  // ---- 建会话 ----
+
+  /**
+   * 建一个新会话：会话 id 只能由 agy 生成（session/new）。建在模式对应的进程里，设好模式和模型；
+   * 模式设不上就报错，不悄悄换成别的模式。
+   */
+  async startThread(args: {
+    cwd: string;
+    model: string;
+    engineMode?: string | undefined;
+  }): Promise<{ threadId: string; model: string; engineMode: string; permissionMode: PermissionMode }> {
+    const mode = isGeminiMode(args.engineMode) ? args.engineMode : DEFAULT_GEMINI_MODE;
+    const where = processOf(mode);
+    let result: unknown;
+    try {
+      result = await this.#clients[where].call('session/new', { cwd: args.cwd, mcpServers: [] }, { timeoutMs: NEW_SESSION_TIMEOUT_MS });
+    } catch (err) {
+      this.noteFailure(err instanceof Error ? err.message : String(err), errorKindOf(err));
+      throw err;
+    }
+    const sessionId = isRecord(result) ? str(result['sessionId']) : undefined;
+    if (sessionId === undefined) throw new AcpError('session/new 没有返回 sessionId');
+    this.noteSessionResponse(result);
+    const modes = isRecord(result) ? result['modes'] : undefined;
+    const close = () => this.#clients[where].call('session/close', { sessionId }).catch(() => {});
+    if (!isRecord(modes) || str(modes['currentModeId']) !== acpModeOf(mode)) {
+      try {
+        await this.#clients[where].call('session/set_mode', { sessionId, modeId: acpModeOf(mode) });
+      } catch (err) {
+        await close();
+        throw new Error(`agy 不能切到权限模式 ${mode}：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    let model = configValue(result, 'model') ?? GEMINI_DEFAULT_MODEL;
+    if (args.model !== '' && args.model !== GEMINI_DEFAULT_MODEL && args.model !== model) {
+      try {
+        await this.#clients[where].call('session/set_config_option', { sessionId, configId: 'model', value: args.model });
+      } catch (err) {
+        await close();
+        throw new Error(`agy 不能切到模型 ${args.model}：${err instanceof Error ? err.message : String(err)}`);
+      }
+      model = args.model;
+    }
+    return { threadId: sessionId, model, engineMode: mode, permissionMode: legacyFromMode(mode) };
+  }
+
+  createSession(args: CreateSessionArgs): GeminiSession {
+    return new GeminiSession({
+      sessionId: args.sessionId,
+      cwd: args.cwd,
+      model: args.model,
+      permissionMode: args.permissionMode,
+      engineMode: args.engineMode,
+      effort: args.effort,
+      resume: args.resume === true,
+      client: this,
+      emit: args.emit,
+      onMeta: args.onMeta,
+      onIdle: args.onIdle,
+      log: this.#log,
+      now: this.#now,
+    });
+  }
+
+  /** 斜杠菜单：agy 报来的命令和 skill（还没建过会话时先取一次目录） */
+  async slashCommands(_cwd: string): Promise<SlashCommand[]> {
+    if (this.#commands.length === 0) await this.refresh();
+    return [...this.#commands];
+  }
+
+  /**
+   * 取模型目录、斜杠命令、登录状态，不调模型、不耗额度：在 reader 里续接一个已有会话再关掉。
+   * 没发过消息的会话 agy 也会存成文件（只是不列出），所以一个会话都没有时才 session/new
+   * 失败写进 summary，不抛
+   */
+  refresh(): Promise<void> {
+    this.#refreshing ??= this.#refresh().finally(() => {
+      this.#refreshing = undefined;
+    });
+    return this.#refreshing;
+  }
+
+  async #refresh(): Promise<void> {
+    const reader = this.#clients.reader;
+    try {
+      // 挑最久没动过的：尽量不碰终端里正在用的会话
+      const existing = (await this.listSessions()).sort((a, b) => a.lastActivityAt - b.lastActivityAt)[0];
+      let sessionId: string | undefined;
+      let result: unknown;
+      if (existing !== undefined) {
+        sessionId = existing.sessionId;
+        result = await reader.call(
+          'session/resume',
+          { sessionId, cwd: existing.cwd === '' ? this.#catalogCwd : existing.cwd, mcpServers: [] },
+          { timeoutMs: NEW_SESSION_TIMEOUT_MS },
+        );
+      } else {
+        result = await reader.call('session/new', { cwd: this.#catalogCwd, mcpServers: [] }, { timeoutMs: NEW_SESSION_TIMEOUT_MS });
+        sessionId = isRecord(result) ? str(result['sessionId']) : undefined;
+      }
+      this.noteSessionResponse(result);
+      // 命令清单紧跟着推来，稍等再关
+      await Bun.sleep(200);
+      if (sessionId !== undefined) await reader.call('session/close', { sessionId }).catch(() => {});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.#log(`[gemini] 取模型目录失败：${message}`);
+      const kind = errorKindOf(err);
+      if (kind === 'auth') this.noteFailure(message, kind);
+      else if (this.#models.length === 0) {
+        this.#unavailableReason = `agy 不可用：${message}`;
+        this.#onChange();
+      }
+    }
+  }
+
+  // ---- 目录 ----
+
+  onTitle(listener: (sessionId: string, title: string) => void): void {
+    this.#onTitle = listener;
+  }
+
+  async listSessions(): Promise<SessionMeta[]> {
+    const metas: SessionMeta[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < LIST_PAGE_MAX; page++) {
+      const result = await this.#clients.reader.call('session/list', cursor === undefined ? {} : { cursor });
+      const sessions = isRecord(result) && Array.isArray(result['sessions']) ? result['sessions'] : [];
+      for (const raw of sessions) {
+        const meta = sessionToMeta(raw);
+        if (meta !== undefined) metas.push(meta);
+      }
+      cursor = isRecord(result) ? str(result['nextCursor']) : undefined;
+      if (cursor === undefined) break;
+    }
+    for (const meta of metas) {
+      const previous = this.#owned.get(meta.sessionId);
+      if (previous !== undefined && previous.title !== meta.title && meta.title !== '') this.#onTitle?.(meta.sessionId, meta.title);
+    }
+    this.#owned.clear();
+    for (const meta of metas) this.#owned.set(meta.sessionId, meta);
+    return metas;
+  }
+
+  listSessionsBounded(waitMs = LIST_WAIT_MS): Promise<SessionMeta[]> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(this.cachedSessions()), waitMs);
+      this.listSessions().then(
+        (metas) => {
+          clearTimeout(timer);
+          resolve(metas);
+        },
+        (err: unknown) => {
+          clearTimeout(timer);
+          this.#log(`[gemini] 列会话失败：${err instanceof Error ? err.message : String(err)}`);
+          resolve(this.cachedSessions());
+        },
+      );
+    });
+  }
+
+  cachedSessions(): SessionMeta[] {
+    return [...this.#owned.values()];
+  }
+
+  metaOf(sessionId: string): SessionMeta | undefined {
+    return this.#owned.get(sessionId);
+  }
+
+  /** 这个 id 是不是 agy 的会话（不在上次列表里就重新列一次；agy 不可用时抛错） */
+  async owns(sessionId: string): Promise<boolean> {
+    if (this.#owned.has(sessionId) || this.#sessions.has(sessionId)) return true;
+    const missAt = this.#notOwned.get(sessionId);
+    if (missAt !== undefined && this.#now() - missAt < NOT_OWNED_TTL_MS) return false;
+    await this.listSessions();
+    if (this.#owned.has(sessionId)) {
+      this.#notOwned.delete(sessionId);
+      return true;
+    }
+    this.#notOwned.set(sessionId, this.#now());
+    return false;
+  }
+
+  /** 完整历史（旧的在前）：reader 里 session/load 收集重放，再 session/close。同一会话并发只读一次 */
+  history(sessionId: string): Promise<HistoryItem[]> {
+    const running = this.#reading.get(sessionId);
+    if (running !== undefined) return running;
+    const task = this.#readHistory(sessionId).finally(() => {
+      if (this.#reading.get(sessionId) === task) this.#reading.delete(sessionId);
+    });
+    this.#reading.set(sessionId, task);
+    return task;
+  }
+
+  async #readHistory(sessionId: string): Promise<HistoryItem[]> {
+    // 活跃会话 owns() 直接为真、不刷新列表：不在列表里就主动列一次（评审 中6）
+    if (!this.#owned.has(sessionId)) await this.listSessions().catch(() => undefined);
+    const meta = this.#owned.get(sessionId);
+    const cwd = meta?.cwd !== undefined && meta.cwd !== '' ? meta.cwd : (this.#sessions.get(sessionId)?.currentCwd?.() ?? this.#catalogCwd);
+    const updates: Rec[] = [];
+    this.#collecting.set(sessionId, updates);
+    try {
+      await this.#clients.reader.call(
+        'session/load',
+        { sessionId, cwd, mcpServers: [] },
+        { timeoutMs: HISTORY_TIMEOUT_MS },
+      );
+    } catch (err) {
+      if (err instanceof AcpError && err.code === SESSION_NOT_FOUND) {
+        if (this.#sessions.has(sessionId)) return [];
+        throw new Error(`session not found: ${sessionId}`);
+      }
+      throw err;
+    } finally {
+      this.#collecting.delete(sessionId);
+    }
+    await this.#clients.reader.call('session/close', { sessionId }).catch(() => {});
+    return replayToHistory(sessionId, updates, meta?.lastActivityAt ?? this.#now());
+  }
+
+  /** agy 没有改名、删除会话的接口（ACP 和命令行都没有） */
+  async rename(_sessionId: string, _title: string): Promise<void> {
+    throw new Error('agy 不支持改名会话');
+  }
+
+  async delete(_sessionId: string): Promise<void> {
+    throw new Error('agy 不支持删除会话');
+  }
+
+  /** 机器页「重启 Gemini」：换掉全部 agy 进程（重新登录、改配置后）；轮次在跑与否由调用方先查 */
+  async restartProcess(): Promise<void> {
+    for (const name of ['main', 'full', 'reader'] as const) this.#clients[name].restart?.();
+    const before = JSON.stringify(this.summary());
+    this.#unavailableReason = undefined;
+    this.#log('[gemini] agy 进程已按请求重启');
+    if (JSON.stringify(this.summary()) !== before) this.#onChange();
+    await this.refresh();
+  }
+
+  dispose(): void {
+    this.#sessions.clear();
+    for (const name of ['main', 'full', 'reader'] as const) this.#clients[name].dispose();
+  }
+}

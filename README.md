@@ -131,6 +131,20 @@ the agent runs on your own computer.
   Codex terminal UI) is running, restarts that too. Codex does not reload a login for a different
   account in a running process, so use this after switching accounts with `codex login`. It refuses
   while a Codex session is replying or has queued messages; idle sessions resume on the next message.
+- With agent 0.32.0 or later, runs Gemini through the Antigravity CLI (`agy acp`) when the machine
+  has a signed-in `agy`: start and continue sessions (including ones from the `agy` terminal UI),
+  streaming, approvals, stop, queued messages, images and files. The new-session sheet and session
+  settings offer agy's models (Gemini, and the other models agy offers) with their thinking levels, and
+  the permission modes 计划 / 询问 / 自动改文件 / 自动 / 完全访问. New Gemini sessions default to
+  完全访问; change it in Settings. 完全访问 has no ACP mode, so those sessions run in a separate agy
+  process started with `--dangerously-skip-permissions`; switching into or out of it takes effect
+  from the next message. The list, titles and history come from agy itself (`session/list`, history by
+  replaying the session in a separate read-only agy process), and the session header shows context
+  usage. Message times in older history are the session's last update time (agy does not record them).
+  Rename, delete, rewind, usage limits and updates are not available for Gemini. If agy is not signed
+  in, its engine card says so; sign in by running `agy` on the machine, then use "重启 Gemini 进程".
+  `TRINE_ENGINES` lists the engines to enable (default `claude,codex,gemini`), `TRINE_GEMINI_BIN`
+  chooses the `agy` executable.
 - Hides temporary sessions by default (working directory under a system temp directory, or
   non-interactive runs such as `claude -p`); a list filter shows them again.
 - Relays tool approval requests and interactive questions to your browser.

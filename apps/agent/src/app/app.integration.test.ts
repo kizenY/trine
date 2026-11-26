@@ -32,6 +32,7 @@ import type { SpawnedProcess, SpawnFn } from './claude-cli.ts';
 import { agentPaths } from './config.ts';
 import { AGENT_VERSION } from './machine-info.ts';
 import { FakeAppServer, fakeThread, rpcError } from '../engine/codex/fake-app-server.ts';
+import { FakeAcp, fakeSessionResponse } from '../engine/gemini/fake-acp.ts';
 
 // ---------------------------------------------------------------------------
 // 夹具
@@ -83,6 +84,7 @@ async function createApp(
     restart?: AgentAppDeps['restart'];
     claudeLatest?: AgentAppDeps['claudeLatest'];
     spawnCodexAppServer?: AgentAppDeps['spawnCodexAppServer'];
+    spawnGeminiAcp?: AgentAppDeps['spawnGeminiAcp'];
   } = {},
 ): Promise<AgentApp> {
   const { app: created } = await startEchoAgent({
@@ -986,6 +988,85 @@ describe('AgentApp · Codex 引擎（假 app-server）', () => {
     const resumes = fake.calls.filter((c) => c.method === 'thread/resume').length;
     send(client, { type: 'input.send', sessionId: 'codex-thread-1', clientMsgId: 'c2', text: 'again' });
     await waitFor(() => fake.calls.filter((c) => c.method === 'thread/resume').length === resumes + 1, '再次 resume');
+    client.close();
+  });
+});
+
+describe('AgentApp · Gemini 引擎（假 agy acp）', () => {
+  test('新建 Gemini 会话、发消息、审批；列表与历史走 reader；机器信息带模型目录', async () => {
+    const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const common = {
+      'session/new': () => ({ sessionId: sid, ...fakeSessionResponse() }),
+      'session/set_mode': () => ({}),
+      'session/close': () => ({}),
+    };
+    const main = new FakeAcp({
+      ...common,
+      'session/prompt': async (params, ctx) => {
+        const call = { toolCallId: 't1', name: 'run_command', rawInput: { CommandLine: 'echo hi' }, kind: 'execute', title: 'echo hi' };
+        ctx.update(sid, { sessionUpdate: 'tool_call', ...call, status: 'pending' });
+        await ctx.request('session/request_permission', {
+          sessionId: (params as { sessionId: string }).sessionId,
+          toolCall: call,
+          options: [
+            { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+          ],
+        });
+        ctx.update(sid, { sessionUpdate: 'tool_call_update', ...call, status: 'completed' });
+        ctx.update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello from agy' } });
+        return { stopReason: 'end_turn' };
+      },
+    });
+    const full = new FakeAcp({ ...common });
+    const reader = new FakeAcp({
+      ...common,
+      'session/resume': () => fakeSessionResponse(),
+      'session/list': () => ({ sessions: [{ sessionId: sid, cwd: '/tmp', title: 'Say Hi', updatedAt: '2026-11-26T07:56:45Z' }] }),
+      'session/load': (params, ctx) => {
+        ctx.update((params as { sessionId: string }).sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'say hi' } });
+        return fakeSessionResponse();
+      },
+    });
+    await app.stop();
+    app = await createApp({ spawnGeminiAcp: { main: main.spawn, full: full.spawn, reader: reader.spawn } });
+    const client = await pairAndConnect();
+    await waitFor(
+      () => eventsOf(client).some((e) => e.type === 'machine.info' && (e.info.engines?.find((x) => x.id === 'gemini')?.models?.length ?? 0) > 0),
+      'machine.info 带 Gemini 模型目录',
+    );
+
+    send(client, { type: 'session.create', reqId: 'g-create', cwd: '/tmp', model: 'default', permissionMode: 'default', engine: 'gemini', engineMode: 'default' });
+    await waitFor(() => eventsOf(client).some((e) => e.type === 'session.create.response'), '新建应答');
+    const created = eventsOf(client).find((e) => e.type === 'session.create.response');
+    expect(created?.type === 'session.create.response' && created.session).toMatchObject({ sessionId: sid, engine: 'gemini', engineMode: 'default' });
+    expect(full.calls).toEqual([]);
+
+    send(client, { type: 'input.send', sessionId: sid, clientMsgId: 'g1', text: 'say hi' });
+    await waitFor(() => eventsOf(client).some((e) => e.type === 'permission.request'), '审批请求');
+    const request = eventsOf(client).find((e) => e.type === 'permission.request');
+    expect(request?.type === 'permission.request' && request.toolName).toBe('Shell');
+    send(client, {
+      type: 'permission.respond',
+      sessionId: sid,
+      requestId: request?.type === 'permission.request' ? request.requestId : '',
+      verdict: 'allow',
+    });
+    await waitFor(() => eventsOf(client).some((e) => e.type === 'run.done'), 'run.done');
+    const done = eventsOf(client).find((e) => e.type === 'assistant.done');
+    expect(done?.type === 'assistant.done' && done.text).toBe('hello from agy');
+
+    send(client, { type: 'session.list.request', reqId: 'g-list' });
+    await waitFor(() => eventsOf(client).some((e) => e.type === 'session.list.response'), '列表应答');
+    const list = eventsOf(client).find((e) => e.type === 'session.list.response');
+    expect(list?.type === 'session.list.response' && list.sessions.find((m) => m.sessionId === sid)?.engine).toBe('gemini');
+
+    // 不认识的模式拒绝，不悄悄放宽
+    send(client, { type: 'session.create', reqId: 'g-bad', cwd: '/tmp', model: 'default', permissionMode: 'default', engine: 'gemini', engineMode: 'yolo' });
+    await waitFor(
+      () => eventsOf(client).some((e) => e.type === 'error.fatal' && e.message.includes('Gemini 不认识权限模式')),
+      '拒绝未知模式',
+    );
     client.close();
   });
 });
