@@ -141,7 +141,9 @@ the agent runs on your own computer.
   from the next message. The list, titles and history come from agy itself (`session/list`, history by
   replaying the session in a separate read-only agy process), and the session header shows context
   usage. Message times in older history are the session's last update time (agy does not record them).
-  Rename, delete, rewind, usage limits and updates are not available for Gemini. If agy is not signed
+  Account 5-hour and weekly quota limits are read via agy's `statusLine` setting without sending a prompt,
+  and the machine page checks agy's release manifest every 6 hours and can run `agy update` (including
+  the per-engine automatic update switch). Rename, delete and rewind are not available for Gemini. If agy is not signed
   in, its engine card says so; sign in by running `agy` on the machine, then use "重启 Gemini 进程".
   `TRINE_ENGINES` lists the engines to enable (default `claude,codex,gemini`), `TRINE_GEMINI_BIN`
   chooses the `agy` executable.

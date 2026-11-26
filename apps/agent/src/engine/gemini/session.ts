@@ -75,6 +75,8 @@ export interface GeminiSessionOptions {
   emit: (body: EventBody) => void;
   onMeta?: ((meta: SessionRuntimeMeta) => void) | undefined;
   onIdle?: (() => void) | undefined;
+  /** 正常一轮结束后调（刷新账号配额） */
+  onTurnEnd?: (() => void) | undefined;
   log?: ((line: string) => void) | undefined;
   now?: () => number;
 }
@@ -179,6 +181,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   readonly #emit: (body: EventBody) => void;
   readonly #onMeta: ((meta: SessionRuntimeMeta) => void) | undefined;
   readonly #onIdle: (() => void) | undefined;
+  readonly #onTurnEnd: (() => void) | undefined;
   readonly #log: (line: string) => void;
   readonly #now: () => number;
   readonly #queue: InputQueue;
@@ -241,6 +244,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#emit = options.emit;
     this.#onMeta = options.onMeta;
     this.#onIdle = options.onIdle;
+    this.#onTurnEnd = options.onTurnEnd;
     this.#log = options.log ?? (() => {});
     this.#now = options.now ?? Date.now;
     this.#queue = new InputQueue({ now: this.#now });
@@ -689,6 +693,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       permissionCount: this.#permissionCount,
     });
     this.#setState('idle');
+    this.#onTurnEnd?.();
     this.#continueOrIdle();
   }
 

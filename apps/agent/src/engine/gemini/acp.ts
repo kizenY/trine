@@ -183,6 +183,12 @@ export class AcpClient {
     if (this.#holds === 0 && this.#inFlight === 0) this.#armIdle();
   }
 
+  /** 空闲时回收进程（agy update 后用）：有会话持有或请求在途时不动，下次调用拉起新版 */
+  recycle(): void {
+    if (this.#transport === undefined || this.#holds > 0 || this.#inFlight > 0) return;
+    this.#stop(new AcpError('Gemini 进程已回收'));
+  }
+
   /** 立即换掉进程（机器页「重启 Gemini」：换登录后旧进程不重新读）。加载着的会话按进程退出处理 */
   restart(): void {
     this.#startFailedAt = undefined;

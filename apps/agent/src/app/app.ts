@@ -93,6 +93,8 @@ import { spawnGeminiAcp, type SpawnAcp } from '../engine/gemini/acp.ts';
 import { GEMINI_ENGINE_ID, GeminiEngine, type GeminiProcessName } from '../engine/gemini/engine.ts';
 import { GEMINI_DEFAULT_BIN, GEMINI_DEFAULT_MODEL } from '../engine/gemini/ids.ts';
 import { isGeminiMode } from '../engine/gemini/modes.ts';
+import { probeAgyQuota } from '../engine/gemini/quota.ts';
+import { GeminiLatestChecker, geminiVersionNumber } from '../engine/gemini/update.ts';
 import { FLAGS_SWEEP_INTERVAL_MS, SessionFlagsStore } from './session-flags.ts';
 import { AgentState } from './state.ts';
 
@@ -145,6 +147,10 @@ export interface AgentAppDeps {
   claudeUpdateTimeoutMs?: number;
   /** 查 claude 最新版本的 fetch 与 claude 配置目录（测试）；默认真网络、claudeConfigDir() */
   claudeLatest?: { fetchImpl?: typeof fetch; configDir?: string };
+  /** 查 Gemini（agy）最新版本的 fetch 与平台名（测试）；默认真网络与当前平台 */
+  geminiLatest?: { fetchImpl?: typeof fetch; manifestPlatform?: string };
+  /** 探测 Gemini 账号配额（测试注入）；默认用 agy statusLine 探测 */
+  probeGeminiQuota?: (signal: AbortSignal) => Promise<NonNullable<EngineSummary['rateLimits']>['windows'] | undefined>;
   /** 扩展进程执行（测试注入假 runner）；默认真起子进程 */
   extRunner?: Pick<ExtensionRunner, 'run'>;
   /** 首次生成身份时指定 machineId（测试） */
@@ -194,6 +200,8 @@ export class AgentApp {
   #gemini: GeminiEngine | undefined;
   /** 能找到 codex 可执行文件时才有：测试注入的 app-server 不能更新 */
   #codexUpdate: { updater: ClaudeUpdater; latest: CodexLatestChecker } | undefined;
+  /** 能找到 agy 可执行文件时才有：测试注入的 ACP 不能更新 */
+  #geminiUpdate: { updater: ClaudeUpdater; latest: GeminiLatestChecker } | undefined;
   /** 重启 Codex 时顺带重启机器上的常驻 daemon；测试注入的 app-server 没有可执行文件，不碰 daemon */
   #codexDaemon: (() => Promise<CodexDaemonRestart>) | undefined;
   #machineStats!: MachineStatsWatcher;
@@ -328,6 +336,11 @@ export class AgentApp {
                     return /^\d+\.\d+/.test(raw) ? raw : undefined;
                   },
                 }),
+            ...(deps.probeGeminiQuota !== undefined
+              ? { probeQuota: deps.probeGeminiQuota }
+              : geminiBin !== undefined && injected === undefined
+                ? { probeQuota: (signal) => probeAgyQuota(geminiBin, { signal, now }) }
+                : {}),
             now,
             log,
             onChange: () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() }),
@@ -455,13 +468,24 @@ export class AgentApp {
       renameMachine: (name) => app.#rename(name, paths.identity),
       updateClaude: () => app.#updateClaude(),
       checkClaude: () => app.#claudeLatest.check(),
-      updateEngine: async (engine) => (engine === CODEX_ENGINE_ID ? app.#codexUpdate?.updater.run() : undefined),
-      checkEngine: async (engine) => (engine === CODEX_ENGINE_ID ? app.#codexUpdate?.latest.check() : undefined),
+      updateEngine: async (engine) =>
+        engine === CODEX_ENGINE_ID
+          ? app.#codexUpdate?.updater.run()
+          : engine === GEMINI_ENGINE_ID
+            ? app.#geminiUpdate?.updater.run()
+            : undefined,
+      checkEngine: async (engine) =>
+        engine === CODEX_ENGINE_ID
+          ? app.#codexUpdate?.latest.check()
+          : engine === GEMINI_ENGINE_ID
+            ? app.#geminiUpdate?.latest.check()
+            : undefined,
       restartEngine: async (engine) =>
         engine === CODEX_ENGINE_ID ? app.#restartCodex() : engine === GEMINI_ENGINE_ID ? app.#restartGemini() : undefined,
       setAutoUpdate: (engine, enabled) => autoUpdate.set(engine, enabled),
       refreshUsage: () => {
         void app.#codex?.refresh();
+        void app.#gemini?.refreshQuota({ force: true });
         return app.#planUsage.refresh();
       },
       codexEngine: codex,
@@ -611,6 +635,43 @@ export class AgentApp {
       });
       app.#codexDaemon = () => restartCodexDaemon(codexPath, spawn === undefined ? {} : { spawn });
     }
+    if (gemini !== undefined && geminiBin !== undefined && injected === undefined) {
+      const spawn = deps.spawnFn;
+      const emitInfo = () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() });
+      const detectGeminiInstall = () => detectPackageInstall(geminiBin, packageTools);
+      app.#geminiUpdate = {
+        updater: new ClaudeUpdater({
+          executable: geminiBin,
+          label: 'agy',
+          plan: async () => {
+            const install = await detectGeminiInstall();
+            return install === undefined ? undefined : updatePlan(install);
+          },
+          currentVersion: () => gemini.summary().version ?? 'unknown',
+          detectVersion: async () =>
+            geminiVersionNumber(await detectClaudeVersion(geminiBin, spawn === undefined ? {} : { spawn })),
+          onVersion: (version) => gemini.noteUpdated(version),
+          ...(spawn === undefined ? {} : { spawn }),
+          log,
+        }),
+        latest: new GeminiLatestChecker({
+          onChange: emitInfo,
+          onChecked: (version) => void autoUpdate.onChecked(GEMINI_ENGINE_ID, version),
+          ...(deps.geminiLatest?.fetchImpl === undefined ? {} : { fetchImpl: deps.geminiLatest.fetchImpl }),
+          ...(deps.geminiLatest?.manifestPlatform === undefined ? {} : { manifestPlatform: deps.geminiLatest.manifestPlatform }),
+          now,
+          log,
+          detectInstall: detectGeminiInstall,
+        }),
+      };
+      void app.#geminiUpdate.latest.loadInstall();
+      const geminiUpdate = app.#geminiUpdate;
+      autoUpdate.register(GEMINI_ENGINE_ID, {
+        currentVersion: () => gemini.summary().version,
+        update: () => geminiUpdate.updater.run(),
+        check: () => geminiUpdate.latest.check(),
+      });
+    }
 
     // ---- 自重启（见 restart.ts）----
     const restartDeps = deps.restart ?? {};
@@ -719,6 +780,8 @@ export class AgentApp {
     this.#autoUpdate.dispose();
     this.#codexUpdate?.updater.dispose();
     this.#codexUpdate?.latest.dispose();
+    this.#geminiUpdate?.updater.dispose();
+    this.#geminiUpdate?.latest.dispose();
     this.#commandsProbe.dispose();
     this.#planUsage.dispose();
     this.#codex?.dispose();
@@ -796,9 +859,24 @@ export class AgentApp {
       engines: [
         withAutoUpdate(claudeEngineSummary(this.claudeVersion), this.#autoUpdate?.state(CLAUDE_ENGINE_ID)),
         ...(this.#codex === undefined ? [] : [this.#codexSummary(this.#codex)]),
-        ...(this.#gemini === undefined ? [] : [this.#gemini.summary()]),
+        ...(this.#gemini === undefined ? [] : [this.#geminiSummary(this.#gemini)]),
       ],
     });
+  }
+
+  #geminiSummary(gemini: GeminiEngine): EngineSummary {
+    const summary = gemini.summary();
+    if (this.#geminiUpdate === undefined) return summary;
+    const { install, ...latest } = this.#geminiUpdate.latest.current;
+    return withAutoUpdate(
+      {
+        ...summary,
+        capabilities: { ...summary.capabilities, update: true },
+        latest,
+        ...(install === undefined ? {} : { install }),
+      },
+      this.#autoUpdate?.state(GEMINI_ENGINE_ID),
+    );
   }
 
   #codexSummary(codex: CodexEngine): EngineSummary {
@@ -1029,6 +1107,7 @@ export class AgentApp {
   startClaudeLatestChecks(): void {
     this.#claudeLatest.startAuto();
     this.#codexUpdate?.latest.startAuto();
+    this.#geminiUpdate?.latest.startAuto();
   }
 
   #emitMachine(body: EventBody): void {

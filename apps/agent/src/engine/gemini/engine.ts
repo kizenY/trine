@@ -9,7 +9,7 @@
  *   读历史不在 main 里做：同一会话在一个进程里 load，重放会和正在跑的那一轮的更新混在一起。
  */
 import { homedir } from 'node:os';
-import type { EngineModel, EngineSummary, HistoryItem, PermissionMode, SessionMeta, SlashCommand } from '@trine/core';
+import type { EngineModel, EngineRateWindow, EngineSummary, HistoryItem, PermissionMode, SessionMeta, SlashCommand } from '@trine/core';
 import type { CreateSessionArgs } from '../../bridge/manager.ts';
 import { AcpClient, AcpError, type AcpCallOptions, type AcpClientOptions, type SpawnAcp } from './acp.ts';
 import { replayToHistory } from './history.ts';
@@ -45,6 +45,8 @@ const LIST_WAIT_MS = 3_000;
 const NOT_OWNED_TTL_MS = 60_000;
 /** reader 进程用完很快退出 */
 const READER_IDLE_MS = 60_000;
+/** 非手动刷新配额的最小间隔：避免连续短轮次频繁起 TUI 探测 */
+const DEFAULT_QUOTA_MIN_INTERVAL_MS = 60_000;
 /** 思考强度的排序（agy 的模型 id 是「型号-强度」） */
 const EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -125,7 +127,7 @@ export function sessionToMeta(raw: unknown): SessionMeta | undefined {
 }
 
 export type GeminiClient = Pick<AcpClient, 'call' | 'notify' | 'dispose'> &
-  Partial<Pick<AcpClient, 'hold' | 'release' | 'restart' | 'agentVersion'>>;
+  Partial<Pick<AcpClient, 'hold' | 'release' | 'recycle' | 'restart' | 'agentVersion'>>;
 
 export interface GeminiEngineOptions {
   /** 每个进程的 spawn；不给的进程用不了（调用时报错） */
@@ -136,11 +138,15 @@ export interface GeminiEngineOptions {
   clientOptions?: Pick<AcpClientOptions, 'callTimeoutMs' | 'initTimeoutMs' | 'idleMs' | 'startRetryMs'>;
   /** `agy --version`（app 启动时探测）；没启动过进程前就靠它显示 */
   version?: () => Promise<string | undefined>;
+  /** 经 agy statusLine 探测一次账号配额（5h / 1w）；不给 = 不上报配额 */
+  probeQuota?: (signal: AbortSignal) => Promise<EngineRateWindow[] | undefined>;
+  /** 非手动刷新配额的最小间隔（毫秒）；默认 60 秒 */
+  quotaMinIntervalMs?: number;
   /** 一个 agy 会话都没有时，取模型目录用的 session/new 的目录；读历史找不到目录时也用它 */
   catalogCwd?: string;
   now?: () => number;
   log?: (line: string) => void;
-  /** summary 变了（登录状态、版本、模型目录）：调用方广播 machine.info */
+  /** summary 变了（登录状态、版本、模型目录、配额）：调用方广播 machine.info */
   onChange?: () => void;
 }
 
@@ -158,10 +164,19 @@ export class GeminiEngine implements GeminiSessionClient {
   readonly #catalogCwd: string;
   readonly #owned = new Map<string, SessionMeta>();
   readonly #notOwned = new Map<string, number>();
+  readonly #probeQuota: ((signal: AbortSignal) => Promise<EngineRateWindow[] | undefined>) | undefined;
+  readonly #quotaMinIntervalMs: number;
   #models: EngineModel[] = [];
   #commands: SlashCommand[] = [];
   #unavailableReason: string | undefined;
   #version: string | undefined;
+  /** 更新后探测到的版本：跑着的进程可能还是旧版，界面显示磁盘上已装好的 */
+  #installedVersion: string | undefined;
+  #windows: EngineRateWindow[] = [];
+  #rateAt = 0;
+  #quotaRefreshing: Promise<void> | undefined;
+  #quotaAbort: AbortController | undefined;
+  #disposed = false;
   #onTitle: ((sessionId: string, title: string) => void) | undefined;
   #refreshing: Promise<void> | undefined;
 
@@ -170,6 +185,8 @@ export class GeminiEngine implements GeminiSessionClient {
     this.#log = options.log ?? (() => {});
     this.#onChange = options.onChange ?? (() => {});
     this.#catalogCwd = options.catalogCwd ?? homedir();
+    this.#probeQuota = options.probeQuota;
+    this.#quotaMinIntervalMs = options.quotaMinIntervalMs ?? DEFAULT_QUOTA_MIN_INTERVAL_MS;
     const make = (name: GeminiProcessName): GeminiClient =>
       options.clients?.[name] ??
       new AcpClient({
@@ -201,7 +218,8 @@ export class GeminiEngine implements GeminiSessionClient {
   }
 
   summary(): EngineSummary {
-    const version = this.#clients.main.agentVersion ?? this.#clients.reader.agentVersion ?? this.#version;
+    const runningVersion = this.#clients.main.agentVersion ?? this.#clients.reader.agentVersion ?? this.#version;
+    const version = this.#installedVersion ?? runningVersion;
     return {
       id: GEMINI_ENGINE_ID,
       displayName: 'Gemini',
@@ -211,7 +229,50 @@ export class GeminiEngine implements GeminiSessionClient {
       capabilities: { interactive: true, attachments: true, effort: true, restart: true },
       ...(this.#models.length === 0 ? {} : { models: this.#models }),
       modes: GEMINI_MODES,
+      ...(this.#windows.length === 0 ? {} : { rateLimits: { windows: this.#windows, updatedAt: this.#rateAt } }),
     };
+  }
+
+  /** `agy update` 跑完：记下装好的版本；空闲的进程回收，下次调用起新版 */
+  noteUpdated(version: string): void {
+    if (/^\d/.test(version)) this.#installedVersion = version.slice(0, 64);
+    for (const name of ['main', 'full', 'reader'] as const) this.#clients[name].recycle?.();
+    this.#onChange();
+  }
+
+  /** 刷新账号级配额（5h / 1w）：单飞；非 force 时按间隔节流。不抛 */
+  refreshQuota(options: { force?: boolean } = {}): Promise<void> {
+    if (this.#disposed || this.#probeQuota === undefined) return Promise.resolve();
+    if (this.#quotaRefreshing !== undefined) return this.#quotaRefreshing;
+    if (options.force !== true && this.#rateAt > 0 && this.#now() - this.#rateAt < this.#quotaMinIntervalMs) {
+      return Promise.resolve();
+    }
+    const task = this.#refreshQuota().finally(() => {
+      if (this.#quotaRefreshing === task) this.#quotaRefreshing = undefined;
+    });
+    this.#quotaRefreshing = task;
+    return task;
+  }
+
+  async #refreshQuota(): Promise<void> {
+    const probe = this.#probeQuota;
+    if (probe === undefined || this.#disposed) return;
+    const abort = new AbortController();
+    this.#quotaAbort = abort;
+    try {
+      const windows = await probe(abort.signal);
+      if (this.#disposed || windows === undefined || windows.length === 0) return;
+      const before = JSON.stringify(this.summary());
+      this.#windows = windows;
+      this.#rateAt = this.#now();
+      if (JSON.stringify(this.summary()) !== before) this.#onChange();
+    } catch (err) {
+      if (!this.#disposed) {
+        this.#log(`[gemini] 读取账号配额失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    } finally {
+      if (this.#quotaAbort === abort) this.#quotaAbort = undefined;
+    }
   }
 
   // ---- GeminiSessionClient ----
@@ -387,6 +448,7 @@ export class GeminiEngine implements GeminiSessionClient {
       emit: args.emit,
       onMeta: args.onMeta,
       onIdle: args.onIdle,
+      onTurnEnd: () => void this.refreshQuota(),
       log: this.#log,
       now: this.#now,
     });
@@ -432,6 +494,7 @@ export class GeminiEngine implements GeminiSessionClient {
       // 命令清单紧跟着推来，稍等再关
       await Bun.sleep(200);
       if (sessionId !== undefined) await reader.call('session/close', { sessionId }).catch(() => {});
+      void this.refreshQuota();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.#log(`[gemini] 取模型目录失败：${message}`);
@@ -562,12 +625,17 @@ export class GeminiEngine implements GeminiSessionClient {
     for (const name of ['main', 'full', 'reader'] as const) this.#clients[name].restart?.();
     const before = JSON.stringify(this.summary());
     this.#unavailableReason = undefined;
+    this.#installedVersion = undefined;
     this.#log('[gemini] agy 进程已按请求重启');
     if (JSON.stringify(this.summary()) !== before) this.#onChange();
     await this.refresh();
+    void this.refreshQuota({ force: true });
   }
 
   dispose(): void {
+    this.#disposed = true;
+    this.#quotaAbort?.abort();
+    this.#quotaAbort = undefined;
     this.#sessions.clear();
     for (const name of ['main', 'full', 'reader'] as const) this.#clients[name].dispose();
   }

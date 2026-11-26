@@ -11,7 +11,7 @@ licenses of dependencies, adapted components, fonts or external services.
 | IBM Plex Mono | Bundled through `@fontsource/ibm-plex-mono` | [SIL OFL 1.1](LICENSES/ibm-plex-mono-OFL.txt) |
 | Claude Agent SDK / Claude Code | Agent runtime dependency, installed separately by the package manager / user | Anthropic's separate terms, not this project's MIT license |
 | Simple Icons (`claude` icon path, v16.37.0) | Claude engine mark in `apps/web/src/components/shell/EngineIcon.tsx` | CC0 1.0 (icon data); the mark itself is a trademark, see below |
-| Simple Icons (`googlegemini` icon path, v16.38.1) | Gemini engine mark in `apps/web/src/components/shell/EngineIcon.tsx` | CC0 1.0 (icon data); the mark itself is a trademark, see below |
+| Lobe Icons (`gemini-color` icon path, `@lobehub/icons-static-svg` v1.106.0) | Gemini engine mark in `apps/web/src/components/shell/EngineIcon.tsx` | [MIT](LICENSES/lobe-icons-MIT.txt); the mark itself is a trademark, see below |
 | Lobe Icons (`codex` monochrome icon path, `@lobehub/icons-static-svg` v1.102.0) | Codex engine mark in `apps/web/src/components/shell/EngineIcon.tsx` | [MIT](LICENSES/lobe-icons-MIT.txt); the mark itself is a trademark, see below |
 
 ## Trademarks

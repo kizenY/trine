@@ -41,6 +41,22 @@ export const RUNNING_SESSIONS_NOTE = '运行中的会话仍是旧版本，新开
 /** Codex 所有活跃会话共用一个 app-server 进程，要它们都结束才换 */
 export const CODEX_RUNNING_NOTE = '有活跃会话时 Codex 进程不会重启，会话都结束后才用上新版。';
 
+/** Gemini 的活跃会话按需加载在 agy 进程里，运行中的不打断 */
+export const GEMINI_RUNNING_NOTE = '运行中的会话仍是旧版本，新开或重新加载的会话才会用上新版；也可以在下方重启 Gemini 进程。';
+
+/** 非 Claude 引擎的默认更新命令（包管理器安装时由 install.command 覆盖） */
+export function engineUpdateCommand(engineId: string): string {
+  if (engineId === 'gemini') return 'agy update';
+  return `${engineId} update`;
+}
+
+/** 更新对运行中会话的影响说明 */
+export function engineRunningNote(engineId: string): string {
+  if (engineId === 'codex') return CODEX_RUNNING_NOTE;
+  if (engineId === 'gemini') return GEMINI_RUNNING_NOTE;
+  return RUNNING_SESSIONS_NOTE;
+}
+
 /** 更新应答中各引擎共有的部分 */
 export type UpdateResult = Pick<ClaudeUpdateResult, 'ok' | 'fromVersion' | 'toVersion' | 'output' | 'outputTruncated' | 'error'>;
 

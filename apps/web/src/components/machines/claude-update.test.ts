@@ -9,7 +9,13 @@ import {
   shortClaudeVersion,
   summarizeClaudeUpdate,
   summarizeClaudeUpdateError,
-  supportsClaudeUpdate, engineLatestView, engineUpdateHints, CODEX_RUNNING_NOTE,
+  supportsClaudeUpdate,
+  engineLatestView,
+  engineRunningNote,
+  engineUpdateCommand,
+  engineUpdateHints,
+  CODEX_RUNNING_NOTE,
+  GEMINI_RUNNING_NOTE,
 } from './claude-update.ts';
 
 function res(over: Partial<ClaudeUpdateResult> = {}): ClaudeUpdateResult {
@@ -190,5 +196,20 @@ describe('其他引擎', () => {
     expect(summary.title).toBe('Codex 已更新：1 → 2');
     expect(summary.detail).toBe(CODEX_RUNNING_NOTE);
     expect(summarizeClaudeCheck({ ok: true, currentVersion: '0.1.0', latest: { version: '0.2.0' } }, 'Codex').title).toBe('Codex 有新版本：0.1.0 → 0.2.0');
+  });
+
+  test('按引擎给出更新命令、运行中会话说明与可更新提示', () => {
+    expect(engineUpdateCommand('codex')).toBe('codex update');
+    expect(engineUpdateCommand('gemini')).toBe('agy update');
+    expect(engineRunningNote('codex')).toBe(CODEX_RUNNING_NOTE);
+    expect(engineRunningNote('gemini')).toBe(GEMINI_RUNNING_NOTE);
+    expect(
+      engineUpdateHints({
+        claudeVersion: '2.1.308',
+        engines: [
+          { id: 'gemini', displayName: 'Gemini', available: true, capabilities: { update: true }, version: '1.5.18', latest: { version: '1.5.19' } },
+        ],
+      }),
+    ).toEqual(['gemini 可更新 → 1.5.19']);
   });
 });

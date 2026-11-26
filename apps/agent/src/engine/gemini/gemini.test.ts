@@ -428,4 +428,43 @@ describe('GeminiEngine / GeminiSession（agy acp）', () => {
     await waitFor(() => h.events.some((e) => e.type === 'run.done'), 'run.done');
     expect(titles).toEqual(['Run Tests']);
   });
+
+  test('配额刷新：进 summary.rateLimits，非 force 按间隔节流，force 立刻重探；更新后记新版本并回收空闲进程', async () => {
+    let clock = 1_000_000;
+    let probes = 0;
+    let changes = 0;
+    const reader = new FakeAcp({
+      'session/list': () => ({ sessions: [{ sessionId: 'old', cwd: '/p', updatedAt: '2026-01-01T00:00:00Z' }] }),
+      'session/resume': () => fakeSessionResponse(),
+      'session/close': () => ({}),
+    });
+    const main = new FakeAcp({ 'session/prompt': () => ({ stopReason: 'end_turn' }) });
+    const full = new FakeAcp();
+    const engine = new GeminiEngine({
+      spawn: { main: main.spawn, full: full.spawn, reader: reader.spawn },
+      now: () => clock,
+      onChange: () => (changes += 1),
+      quotaMinIntervalMs: 60_000,
+      probeQuota: async () => {
+        probes += 1;
+        return [{ id: 'gemini-5h', durationMins: 300, percent: probes * 10 }];
+      },
+    });
+    await engine.refreshQuota();
+    expect(probes).toBe(1);
+    expect(engine.summary().rateLimits).toEqual({ windows: [{ id: 'gemini-5h', durationMins: 300, percent: 10 }], updatedAt: 1_000_000 });
+    // 间隔内非 force 跳过
+    clock += 10_000;
+    await engine.refreshQuota();
+    expect(probes).toBe(1);
+    // force 绕过节流
+    await engine.refreshQuota({ force: true });
+    expect(probes).toBe(2);
+    expect(engine.summary().rateLimits?.windows[0]?.percent).toBe(20);
+    // 更新后记新版本
+    engine.noteUpdated('1.6.0');
+    expect(engine.summary().version).toBe('1.6.0');
+    expect(changes).toBeGreaterThanOrEqual(3);
+    engine.dispose();
+  });
 });

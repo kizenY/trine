@@ -166,15 +166,33 @@ describe('MachineUsageRows', () => {
   };
   const claude = { id: 'claude', displayName: 'Claude Code', available: true, capabilities: {} };
 
-  test('每个引擎一行，行首图标 + 名字', () => {
-    const el = render(<MachineUsageRows info={{ agentVersion: '0.25.0', rateLimits, engines: [claude, codex] }} now={now} />);
+  test('每个引擎一行，行首图标 + 名字（含 Gemini 四色图标）', () => {
+    const gemini = {
+      id: 'gemini',
+      displayName: 'Gemini',
+      available: true,
+      capabilities: {},
+      rateLimits: {
+        windows: [
+          { id: 'gemini-5h', durationMins: 300, percent: 3 },
+          { id: 'gemini-weekly', durationMins: 10_080, percent: 2 },
+        ],
+        updatedAt: now,
+      },
+    };
+    const el = render(<MachineUsageRows info={{ agentVersion: '0.32.0', rateLimits, engines: [claude, codex, gemini] }} now={now} />);
     const rows = Array.from(el.querySelectorAll('[data-testid="usage-row"]')) as HTMLElement[];
-    expect(rows.map((r) => r.dataset['engine'])).toEqual(['claude', 'codex']);
+    expect(rows.map((r) => r.dataset['engine'])).toEqual(['claude', 'codex', 'gemini']);
     expect(rows[0]!.querySelector('[data-testid="usage-engine-label"]')!.textContent).toBe('Claude');
     expect(rows[0]!.querySelector('[data-engine-icon="claude"]')).not.toBeNull();
     expect(rows[1]!.querySelector('[data-testid="usage-engine-label"]')!.textContent).toBe('Codex');
     expect(rows[1]!.querySelector('[data-engine-icon="codex"]')).not.toBeNull();
     expect(rows[1]!.querySelector('[data-testid="engine-usage"]')!.textContent).toBe('1w5%');
+    expect(rows[2]!.querySelector('[data-testid="usage-engine-label"]')!.textContent).toBe('Gemini');
+    const geminiSvg = rows[2]!.querySelector('[data-engine-icon="gemini"]');
+    expect(geminiSvg).not.toBeNull();
+    expect(geminiSvg!.querySelectorAll('linearGradient')).toHaveLength(3);
+    expect(rows[2]!.querySelector('[data-testid="engine-usage"]')!.textContent).toBe('5h3%1w2%');
   });
 
   test('Claude 还没有数据但支持刷新：给提示行；都没有不渲染', () => {

@@ -85,6 +85,7 @@ async function createApp(
     claudeLatest?: AgentAppDeps['claudeLatest'];
     spawnCodexAppServer?: AgentAppDeps['spawnCodexAppServer'];
     spawnGeminiAcp?: AgentAppDeps['spawnGeminiAcp'];
+    probeGeminiQuota?: AgentAppDeps['probeGeminiQuota'];
   } = {},
 ): Promise<AgentApp> {
   const { app: created } = await startEchoAgent({
@@ -1029,11 +1030,24 @@ describe('AgentApp · Gemini 引擎（假 agy acp）', () => {
       },
     });
     await app.stop();
-    app = await createApp({ spawnGeminiAcp: { main: main.spawn, full: full.spawn, reader: reader.spawn } });
+    let quotaCalls = 0;
+    app = await createApp({
+      spawnGeminiAcp: { main: main.spawn, full: full.spawn, reader: reader.spawn },
+      probeGeminiQuota: async () => {
+        quotaCalls += 1;
+        return [{ id: 'gemini-5h', durationMins: 300, percent: quotaCalls * 5 }];
+      },
+    });
     const client = await pairAndConnect();
     await waitFor(
-      () => eventsOf(client).some((e) => e.type === 'machine.info' && (e.info.engines?.find((x) => x.id === 'gemini')?.models?.length ?? 0) > 0),
-      'machine.info 带 Gemini 模型目录',
+      () =>
+        eventsOf(client).some(
+          (e) =>
+            e.type === 'machine.info' &&
+            (e.info.engines?.find((x) => x.id === 'gemini')?.models?.length ?? 0) > 0 &&
+            (e.info.engines?.find((x) => x.id === 'gemini')?.rateLimits?.windows.length ?? 0) > 0,
+        ),
+      'machine.info 带 Gemini 模型目录与配额',
     );
 
     send(client, { type: 'session.create', reqId: 'g-create', cwd: '/tmp', model: 'default', permissionMode: 'default', engine: 'gemini', engineMode: 'default' });
