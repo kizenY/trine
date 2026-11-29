@@ -149,6 +149,8 @@ export interface ClientEvents {
   notice: (notice: ClientNotice) => void;
   /** 服务端对 push.subscribe / push.unsubscribe 的回执（设置页反馈用） */
   pushSubscribed: (ok: boolean, error?: string) => void;
+  /** 收到服务端 push.config（VAPID 公钥），设置页据此刷新推送可用态 */
+  pushConfig: (vapidPublicKey: string | null) => void;
   /** 排队消息为编辑而撤回成功（或未送达的消息点了编辑）：把文本放回该会话的输入框 */
   restoreDraft: (machineId: string, sessionId: string, text: string) => void;
   /** 每条已应用的 a2c 事件（调试 / e2e 断言用） */
@@ -700,6 +702,7 @@ export class TrineClient {
         return;
       case 'push.config':
         this.#pushVapid = frame.vapidPublicKey;
+        this.#emit('pushConfig', frame.vapidPublicKey);
         return;
       case 'push.subscribed':
         this.#emit('pushSubscribed', frame.ok, frame.error);

@@ -158,8 +158,10 @@ export function ChatView(): React.JSX.Element {
   const [insertRequest, setInsertRequest] = useState<{ id: number; text: string } | undefined>(undefined);
   // 换了会话（例如扩展的「新会话接续」跳过来）：面板不跟过去
   useEffect(() => setExtOpen(false), [machineId, sessionId]);
-  // 「已完成」是看过即消的本地提示（store/types.ts doneAt 注释）：进会话即清
+  // 「已完成」是看过即消的本地提示（store/types.ts doneAt 注释）：进会话即清。
+  // 同时把当前会话记进 activeKey，run.done 时若正是它就不打「已完成」（review #9）
   useEffect(() => {
+    store.setState({ activeKey: key });
     store.setState((s) =>
       s.doneAt[key] === undefined ? s : (() => {
         const doneAt = { ...s.doneAt };
@@ -167,6 +169,9 @@ export function ChatView(): React.JSX.Element {
         return { doneAt };
       })(),
     );
+    return () => {
+      store.setState((s) => (s.activeKey === key ? { activeKey: null } : s));
+    };
   }, [key]);
   const composerExts = useComposerExtensions(machineId);
   // 文件查看（agent ≥ 0.20.0，按 machine.info.files 判断）：工具卡与消息里的路径可点，

@@ -104,6 +104,26 @@ describe('storage · peer 落盘取 max', () => {
     expect(loadPrefs(kv).knownModels).toEqual([...DEFAULT_KNOWN_MODELS, 'claude-opus-4-8']);
   });
 
+  test('v5：撤掉预置的 DeepSeek 网关模型，其它模型保留', () => {
+    const kv = new MemoryKv();
+    kv.set(
+      'trine.prefs',
+      JSON.stringify({
+        v: 1,
+        theme: 'system',
+        promptSnippets: [],
+        knownModels: ['deepseek-flash[1m]', 'deepseek-flash', 'deepseek-v4-pro', 'sonnet'],
+        knownModelsSeed: 4,
+      }),
+    );
+    const prefs = loadPrefs(kv);
+    expect(prefs.knownModels).not.toContain('deepseek-flash[1m]');
+    expect(prefs.knownModels).not.toContain('deepseek-flash');
+    expect(prefs.knownModels).not.toContain('deepseek-v4-pro');
+    expect(prefs.knownModels).toContain('sonnet');
+    expect(prefs.knownModelsSeed).toBe(KNOWN_MODELS_SEED);
+  });
+
   test('默认模型 / 权限模式坏值落默认，合法值保留', () => {
     const kv = new MemoryKv();
     const base = { v: 1, theme: 'system', promptSnippets: [], knownModels: [], knownModelsSeed: KNOWN_MODELS_SEED };

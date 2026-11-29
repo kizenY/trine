@@ -60,7 +60,11 @@ export async function boot(): Promise<void> {
         const url = params.targetURL;
         if (url === undefined) return;
         const target = new URL(url, location.href);
-        if (target.origin === location.origin) location.assign(target.pathname + target.search + target.hash);
+        if (target.origin !== location.origin) return;
+        const path = target.pathname + target.search + target.hash;
+        // 冷启动时 Chromium 也会把启动 URL 投给 launchQueue，此时页面已在这个 URL 上；
+        // 目标与当前一致就不导航，省一次多余的整页重载（review #6）。
+        if (path !== location.pathname + location.search + location.hash) location.assign(path);
       } catch {
         // 畸形 URL：忽略，保持当前页
       }

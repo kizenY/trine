@@ -221,6 +221,12 @@ your sessions need, including `TRINE_FILES_ALLOW` (extra directories the browser
 besides each session's working directory; more can be trusted from the browser, stored in
 `<home>/files.json`) or `TRINE_FILES=off` (no file viewing).
 
+Set `TRINE_AUTO_TITLE=on` to have the agent give each session a topic title derived
+from its first message (default **off** — each title is one model request, charged to
+the configured gateway/model). Gateway model cost estimates read `<home>/pricing.json`
+when present; new sessions can also be created headlessly with
+`trine-agent session new --cwd DIR --prompt TEXT`.
+
 ## 5. Add machines, revoke invitations and recover
 
 For each new agent, repeat only the **issue invitation + start with `--enroll`**

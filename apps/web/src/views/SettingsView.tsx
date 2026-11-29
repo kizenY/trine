@@ -373,6 +373,13 @@ function PushNotificationsSetting(): React.JSX.Element {
     });
   }, [client]);
 
+  // push.config 后到时（设置页先打开、连接才建好），刷新「服务端是否启用推送」的判定
+  const [, setPushVapid] = useState(0);
+  useEffect(() => {
+    if (!client) return;
+    return client.on('pushConfig', () => setPushVapid((n) => n + 1));
+  }, [client]);
+
   const supported = pushSupported();
   const serverReady = supported && (client?.pushVapidKey ?? null) !== null;
 
@@ -405,7 +412,7 @@ function PushNotificationsSetting(): React.JSX.Element {
     <section className="flex flex-col gap-2" data-testid="push-setting">
       <h2 className="font-medium">通知</h2>
       <p className="text-text-3 text-xs">
-        任务跑完、等你确认或报错时推系统通知（文案只有机器名与事件类型，不带内容），点通知直达会话。
+        任务跑完、等你确认或报错时推系统通知（文案含机器名、事件类型与会话标题），点通知直达会话。
         仅在 trine 没在前台连着时推送。iOS 需 16.4+ 并从 Safari「添加到主屏幕」安装。
       </p>
       {!supported ? (
@@ -548,7 +555,7 @@ function AttachmentSettings(): React.JSX.Element {
       </div>
       <div className="text-text-3 text-[11px] tracking-[0.05em] uppercase">图片压缩</div>
       <p className="text-text-3 text-xs">
-        超过阈值的图片先在浏览器里缩到长边 2000px 再上传，省流量也更快；不压缩时大图由 agent 交给引擎自己读取缩放。
+        超过阈值的图片先在浏览器里缩到长边 2000px 再上传，省流量也更快；不压缩时大图由 agent 交给 Claude 自己读取缩放。
       </p>
       <div className="flex flex-wrap gap-1.5">
         {COMPRESS_OPTIONS.map((opt) => (
@@ -752,9 +759,7 @@ function SessionDefaults(): React.JSX.Element {
 
   return (
     <section className="flex flex-col gap-2" data-testid="session-defaults">
-      <h3 className="mb-1 font-medium">
-        <EngineName engineId={CLAUDE_ENGINE_ID} name="Claude Code" className="gap-1.5" iconClassName="size-4" />
-      </h3>
+      <h3 className="mb-1 font-medium">Claude Code</h3>
       <div className="text-text-3 text-[11px] tracking-[0.05em] uppercase">模型</div>
       <div className="flex flex-wrap gap-1.5">
         {chips.map((m) => (

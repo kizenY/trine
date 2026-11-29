@@ -89,6 +89,8 @@ export interface SessionsSlice {
    * 不持久化：刷新即失，与「看过即消」的轻提示定位一致。
    */
   doneAt: Record<string, number>;
+  /** 当前正打开看的会话（timelineKey）；null = 没在看会话。run.done 时若正是它就不打「已完成」 */
+  activeKey: string | null;
   /** timelineKey → 会话能力。来源：`session.capabilities` */
   capabilities: Record<string, Capabilities>;
 }

@@ -23,8 +23,10 @@ import { join } from 'node:path';
 
 // 第三方端点（GLM/DeepSeek）默认开 thinking，预算太小会让思考吃光 token、正文为空；
 // 这里给足空间，超时也给到能覆盖一轮思考的量级。
-const TIMEOUT_MS = 15000;
-const MAX_TOKENS = 800;
+const TIMEOUT_MS = 20000;
+// 思考也算在 max_tokens 里：800 在长首条消息上会被思考吃光、正文为空，
+// 调用方拿到 undefined 就只能回退首条消息（历史会话停在第一句话的成因之一）。
+const MAX_TOKENS = 2000;
 const MAX_PROMPT_CHARS = 1200;
 const MAX_TITLE_CHARS = 24;
 
@@ -89,7 +91,8 @@ export async function generateSessionTitle(firstPrompt: string): Promise<string 
         max_tokens: MAX_TOKENS,
         system:
           '你在给 Claude Code 的会话起标题。根据用户的第一条消息，写一个简短的中文主题标题' +
-          `（4-${MAX_TITLE_CHARS} 个字以内），概括这段对话要解决的问题。` +
+          '（4-16 个字，英文专名保留、按一个词算），概括这段对话要解决的问题。' +
+          '标题要完整、不要以「与 / 和 / 的 / 及」这类连接词结尾。' +
           '只输出标题本身：不要引号、不要标点、不要解释。',
         messages: [{ role: 'user', content: prompt }],
       }),

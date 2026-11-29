@@ -23,6 +23,7 @@ export function createTrineStore(): TrineStore {
     serverUrl: null,
     sessions: {},
     doneAt: {},
+    activeKey: null,
     capabilities: {},
     syncing: {},
     timelines: {},
@@ -81,7 +82,8 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
       if (event.sessionId === undefined) return; // 这三类都是会话级事件，理论上必有；防御机器级
       const key = timelineKey(machineId, event.sessionId);
       if (event.type === 'run.done') {
-        store.setState((s) => ({ doneAt: { ...s.doneAt, [key]: now() } }));
+        // 正在看这个会话时不打「已完成」——它就在眼前，不该再提示（review #9）
+        store.setState((s) => (s.activeKey === key ? s : { doneAt: { ...s.doneAt, [key]: now() } }));
       } else if (
         (event.type === 'run.state' && (event.state === 'running' || event.state === 'stopped' || event.state === 'error')) ||
         event.type === 'error.fatal'

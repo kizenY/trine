@@ -33,7 +33,6 @@ import {
 import { EventEmitter, scopedEmitter } from './emitter.ts';
 import type { EngineSession } from '../engine/types.ts';
 import { ClaudeSession, type RewindPoint, type SessionRuntimeMeta } from './session.ts';
-import { readAiTitle, readAiTitles } from './ai-title.ts';
 import { generateSessionTitle } from './auto-title.ts';
 import type { PriceTable } from './pricing.ts';
 import type { HeadlessProbe } from './session-origin.ts';
@@ -68,20 +67,22 @@ export interface SessionSeed {
 /**
  * SDK 会话信息 → 显示标题。
  *
- * 优先级：用户 `/rename` 的 customTitle > CC 自动标题（ai-title）> **首条输入**
- * > SDK 的 summary。
+ * 优先级：`customTitle` > **首条输入** > SDK 的 `summary`。
+ *
+ * SDK 的 `customTitle` 已把转录里的 CC 自动标题（ai-title）并进来
+ * （/rename 的标题 ‖ aiTitle），所以这里不再单独读 ai-title。
  *
  * 关键：没有标题时 SDK 的 `summary` 是**最后一条用户消息**，跟着它走会让列表
  * 标题每问一句就变一次。首条输入稳定，也最接近「这个会话在聊什么」。
  * CC 自动标题只在交互式会话里生成；SDK 会话没有，这时由 trine 自己的
  * auto-title（`flags.autoTitles`）在首轮跑完后补一个主题标题。
  */
-export function titleFromInfo(info: SDKSessionInfo, aiTitle?: string | undefined): string {
+export function titleFromInfo(info: SDKSessionInfo): string {
   // 用 || 而不是 ??：空串（SDK 给 '' 表示没有）也应当继续往下一档回退。
   // 首条是斜杠命令（如 /bujia）时它不是有意义的标题，退回 summary。
   const firstPrompt = info.firstPrompt?.trim();
   const usableFirst = firstPrompt !== undefined && firstPrompt.length >= 4 && !firstPrompt.startsWith('/');
-  return info.customTitle || aiTitle || (usableFirst ? firstPrompt : '') || info.summary || '';
+  return info.customTitle || (usableFirst ? firstPrompt : '') || info.summary || '';
 }
 
 /** SDK 会话信息 → resume 种子 */
@@ -134,6 +135,8 @@ export interface SessionManagerOptions {
   now?: () => number;
   /** 注入 SDK listSessions，测试用 */
   listSessionsFn?: typeof listSessions;
+  /** 注入自动起名（auto-title.ts），测试用——不给就真的打模型 */
+  generateTitleFn?: (firstPrompt: string) => Promise<string | undefined>;
   /** 注入 SDK getSessionInfo / renameSession / deleteSession，测试用（绝不能碰真 ~/.claude） */
   getSessionInfoFn?: typeof getSessionInfo;
   renameSessionFn?: typeof renameSession;
@@ -222,6 +225,12 @@ export interface CreateSessionArgs {
 const DEFAULT_MAX_CONCURRENT = 10;
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_TITLE_RETRY_MS = 5_000;
+/** 自动标题失败后的重试冷却：一轮跑完才试一次，冷却期内不再打模型 */
+const AUTO_TITLE_RETRY_MS = 60_000;
+/** 同一会话在一个 agent 进程里最多试几次自动起名（失败不再无限烧 token） */
+const AUTO_TITLE_MAX_ATTEMPTS = 3;
+/** 每次列会话时最多给几个历史会话补起名（填历史欠账，不一次打爆模型） */
+const AUTO_TITLE_BACKFILL_PER_LIST = 2;
 
 /**
  * `acquire()` 的结果。
@@ -279,8 +288,16 @@ export class SessionManager {
   /** 轮末标题复查的定时器（每个会话至多一个） */
   readonly #titleTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  /** 本进程已尝试过自动起名的会话：失败不重试，避免每轮都打一次模型 */
-  readonly #autoTitleTried = new Set<string>();
+  /**
+   * 自动起名的尝试记录：失败后隔一段时间、下一轮结束时还能再试。
+   * 早先是「试过就不再试」的 Set——首次调用碰上网关刚重启 / 超时，会话就永远
+   * 停在首条消息当标题（见 AUTO_TITLE_RETRY_MS 注释）。
+   */
+  readonly #autoTitleAttempts = new Map<string, { at: number; n: number }>();
+  /** 正在起名的会话（避免列表补名与轮末触发同时打两次） */
+  readonly #autoTitleInFlight = new Set<string>();
+  /** 自动起名实现（测试注入，默认走 auto-title.ts） */
+  readonly #generateTitle: (firstPrompt: string) => Promise<string | undefined>;
 
   /** sessionId → 活跃会话。**这张表就是互斥锁** */
   readonly #sessions = new Map<string, EngineSession>();
@@ -314,6 +331,7 @@ export class SessionManager {
     this.#headlessProbe = options.headlessProbe;
     this.#onRateLimits = options.onRateLimits;
     this.#titleRetryMs = options.titleRetryMs ?? DEFAULT_TITLE_RETRY_MS;
+    this.#generateTitle = options.generateTitleFn ?? generateSessionTitle;
     this.#external?.onTitle?.((sessionId, title) => this.#applyEngineTitle(sessionId, title));
     this.#createSession =
       (() => {
@@ -594,10 +612,6 @@ export class SessionManager {
       externalList,
     ]);
     await this.#probeHeadless(infos);
-    // CC 自动标题在转录里，SDK 不返回（见 ai-title.ts）；一次批量读，带 mtime 缓存
-    const aiTitles = await readAiTitles(
-      infos.map((info) => ({ sessionId: info.sessionId, ...(info.cwd === undefined ? {} : { cwd: info.cwd }) })),
-    );
 
     const out: SessionMeta[] = [];
     const seen = new Set<string>();
@@ -607,9 +621,9 @@ export class SessionManager {
       // 墓碑兜底：删除后子进程 re-stamp 等意外可能留下残缺 jsonl，别让它复活
       if (this.#flags?.isDeleted(info.sessionId) === true) continue;
       // 派生字段回填缓存（验收 V1）：之后 snapshot / #onMeta 的广播与本次列表同口径
-      this.#backfill(info, aiTitles.get(info.sessionId));
+      this.#backfill(info);
       out.push(
-        this.decorate(this.#fromInfo(info, aiTitles.get(info.sessionId)), {
+        this.decorate(this.#fromInfo(info), {
           hasCustomTitle: info.customTitle !== undefined,
         }),
       );
@@ -654,6 +668,8 @@ export class SessionManager {
     }
 
     out.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+    // 停在同一句话上的历史会话：后台慢慢补主题标题（每次列会话限 2 个）
+    this.#backfillTitles(out);
     return out;
   }
 
@@ -771,7 +787,7 @@ export class SessionManager {
     if (current !== undefined) {
       if (current.title === '' || current.lastEvent === undefined) {
         const info = await this.#getSessionInfo(sessionId).catch(() => undefined);
-        if (info !== undefined) this.#backfill(info, await readAiTitle(info.sessionId, info.cwd));
+        if (info !== undefined) this.#backfill(info);
       }
       return this.metaOf(sessionId);
     }
@@ -780,8 +796,7 @@ export class SessionManager {
     const info = await this.#getSessionInfo(sessionId);
     if (info === undefined) return undefined;
     await this.#probeHeadless([info]);
-    const aiTitle = await readAiTitle(info.sessionId, info.cwd);
-    return this.decorate(this.#fromInfo(info, aiTitle), {
+    return this.decorate(this.#fromInfo(info), {
       hasCustomTitle: info.customTitle !== undefined,
     });
   }
@@ -814,17 +829,14 @@ export class SessionManager {
    * 写回，而 snapshot()、`#onMeta` 都从缓存出 meta——没手动改过名的会话缓存
    * title 永远是 ''，rename / archive / 状态迁移广播出去的就是贫瘠版。
    */
-  #backfill(info: SDKSessionInfo, aiTitle?: string | undefined): void {
+  #backfill(info: SDKSessionInfo): void {
     const cached = this.#meta.get(info.sessionId);
     if (cached === undefined) return;
-    const title = titleFromInfo(info, aiTitle);
+    const title = titleFromInfo(info);
     const patch: Partial<SessionMeta> = {};
     if (info.customTitle !== undefined) {
       this.#titled.add(info.sessionId);
       if (cached.title !== info.customTitle) patch.title = info.customTitle;
-    } else if (aiTitle !== undefined) {
-      // CC 自动标题同样要能覆盖缓存：它是转录里会随会话进展更新的正式标题
-      if (cached.title !== aiTitle) patch.title = aiTitle;
     } else if (cached.title === '' && title !== '') {
       patch.title = title;
     }
@@ -849,14 +861,14 @@ export class SessionManager {
   }
 
   /** SDK 会话信息 + 本进程运行时状态 → SessionMeta（未合并标记） */
-  #fromInfo(info: SDKSessionInfo, aiTitle?: string | undefined): SessionMeta {
+  #fromInfo(info: SDKSessionInfo): SessionMeta {
     const live = this.#sessions.get(info.sessionId);
     const cached = this.#meta.get(info.sessionId);
     const remembered = cached === undefined ? this.#rememberedParams?.(info.sessionId) : undefined;
     const state = live?.state ?? cached?.state ?? 'idle';
     return {
       sessionId: info.sessionId,
-      title: titleFromInfo(info, aiTitle),
+      title: titleFromInfo(info),
       state,
       lastActivityAt: live?.lastActivityAt ?? info.lastModified,
       cwd: info.cwd ?? cached?.cwd ?? '',
@@ -963,11 +975,12 @@ export class SessionManager {
    *
    * 只在「标题还等于首条消息」时触发：用户 `/rename` 过（customTitle）或
    * CC 给了自动标题（customTitle/aiTitle）的会话不受影响。生成结果存进
-   * flags（不改转录），失败静默——列表退回显示首条消息。
+   * flags（不改转录），失败静默——列表退回显示首条消息，之后按冷却重试
+   * （历史会话由列表补名兜底，见 #backfillTitles）。
    */
   #maybeAutoTitle(sessionId: string): void {
-    if (process.env.TRINE_AUTO_TITLE === 'off') return;
-    if (this.#autoTitleTried.has(sessionId)) return;
+    // 默认关闭（opt-in）：自动起名会真的调用模型接口，只有显式 TRINE_AUTO_TITLE=on 才开
+    if (process.env.TRINE_AUTO_TITLE !== 'on') return;
     if (this.#flags?.autoTitle(sessionId) !== undefined) return;
     const meta = this.#meta.get(sessionId);
     if (meta === undefined) return;
@@ -975,23 +988,112 @@ export class SessionManager {
     // 斜杠命令 / 过短的输入起不出有意义的标题，交给列表回退 summary
     if (firstPrompt === undefined || firstPrompt.length < 4 || firstPrompt.startsWith('/')) return;
     if (meta.title !== '' && meta.title !== firstPrompt) return;
-    this.#autoTitleTried.add(sessionId);
+    void this.#requestAutoTitle(sessionId, firstPrompt);
+  }
+
+  /**
+   * 真正去打模型起名。轮末（#maybeAutoTitle）、列表补名（#backfillTitles）与启动
+   * 全量补齐（backfillAllTitles）共用，靠 #autoTitleInFlight / 冷却 / 次数上限
+   * 保证同一个会话不会并发或无限重试。
+   * @returns 本次是否真的发起了请求（没发起 = 已有标题 / 正在跑 / 冷却中 / 次数用完）
+   */
+  async #requestAutoTitle(sessionId: string, firstPrompt: string): Promise<boolean> {
     const flags = this.#flags;
-    if (flags === undefined) return;
-    void (async () => {
-      const title = await generateSessionTitle(firstPrompt);
-      if (title === undefined || flags.isDeleted(sessionId)) return;
-      try {
-        await flags.setAutoTitle(sessionId, title);
-      } catch {
-        return;
-      }
+    if (flags === undefined) return false;
+    if (this.#autoTitleInFlight.has(sessionId) || flags.autoTitle(sessionId) !== undefined) return false;
+    const previous = this.#autoTitleAttempts.get(sessionId);
+    if (previous !== undefined) {
+      if (previous.n >= AUTO_TITLE_MAX_ATTEMPTS) return false;
+      if (this.#now() - previous.at < AUTO_TITLE_RETRY_MS) return false;
+    }
+    this.#autoTitleAttempts.set(sessionId, { at: this.#now(), n: (previous?.n ?? 0) + 1 });
+    this.#autoTitleInFlight.add(sessionId);
+    try {
+      const title = await this.#generateTitle(firstPrompt);
+      if (title === undefined || flags.isDeleted(sessionId)) return true;
+      await flags.setAutoTitle(sessionId, title);
       const current = this.#meta.get(sessionId);
-      if (current === undefined) return;
+      if (current === undefined) return true;
       const merged = { ...current, title };
       this.#meta.set(sessionId, merged);
       this.#emitter.emit({ type: 'session.updated', session: this.decorate(merged) }, null);
-    })();
+      return true;
+    } catch {
+      // 起名失败不影响会话；下一轮结束 / 下次列会话按冷却再试
+      return true;
+    } finally {
+      this.#autoTitleInFlight.delete(sessionId);
+    }
+  }
+
+  /**
+   * 历史欠账补名：列表里还停在「首条消息当标题」的 Claude 会话，后台起个主题标题。
+   *
+   * 自动起名原本只在轮末触发——功能上线前建的会话、首轮被重启打断的会话、
+   * 以及首次调用失败后不再重试的会话，就一直顶着第一句话。每次列会话补
+   * AUTO_TITLE_BACKFILL_PER_LIST 个，冷却与次数上限同 #requestAutoTitle，
+   * 所以反复刷新也不会把模型打爆。
+   */
+  #backfillTitles(list: SessionMeta[]): void {
+    if (process.env.TRINE_AUTO_TITLE !== 'on') return;
+    let started = 0;
+    for (const meta of list) {
+      if (started >= AUTO_TITLE_BACKFILL_PER_LIST) return;
+      const firstPrompt = this.#autoTitleCandidate(meta);
+      if (firstPrompt === undefined) continue;
+      const before = this.#autoTitleInFlight.size;
+      void this.#requestAutoTitle(meta.sessionId, firstPrompt);
+      if (this.#autoTitleInFlight.size > before) started++;
+    }
+  }
+
+  /**
+   * 启动后一次性补齐存量会话的主题标题（历史欠账）。
+   *
+   * 与列表补名同一套判断，但不限「每次 2 个」：并发 3 个跑完为止。重启一次就
+   * 清干净，之后每轮结束补名 / 列表补名兜底。慢一点无所谓，别在启动瞬间把网关打满。
+   * @returns 本次实际发起起名的会话数
+   */
+  async backfillAllTitles(): Promise<number> {
+    if (process.env.TRINE_AUTO_TITLE !== 'on') return 0;
+    let list: SessionMeta[];
+    try {
+      list = await this.list();
+    } catch {
+      return 0;
+    }
+    const queue: { sessionId: string; firstPrompt: string }[] = [];
+    for (const meta of list) {
+      const firstPrompt = this.#autoTitleCandidate(meta);
+      if (firstPrompt !== undefined) queue.push({ sessionId: meta.sessionId, firstPrompt });
+    }
+    let started = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const next = queue.shift();
+        if (next === undefined) return;
+        if (await this.#requestAutoTitle(next.sessionId, next.firstPrompt)) started++;
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    return started;
+  }
+
+  /**
+   * 需要补主题标题的会话 → 可用的首条消息；不满足条件返回 undefined。
+   *
+   * 排除：Codex（标题由引擎推）、用户改过名（customTitle）、CC 给了 aiTitle
+   * （title 已不是首条消息）、正在跑的（有 in-flight，由 #requestAutoTitle 再挡一层）。
+   */
+  #autoTitleCandidate(meta: SessionMeta): string | undefined {
+    if (meta.engine === 'codex' || this.#isExternal(meta.sessionId)) return undefined;
+    if (this.#flags?.isDeleted(meta.sessionId) === true) return undefined;
+    if (this.#flags?.autoTitle(meta.sessionId) !== undefined) return undefined;
+    const firstPrompt = meta.firstPrompt?.trim();
+    if (firstPrompt === undefined || firstPrompt.length < 4 || firstPrompt.startsWith('/')) return undefined;
+    // 只补「标题就是首条消息」的：用户改过名、CC 给了 aiTitle 的都不碰
+    if (meta.title !== firstPrompt) return undefined;
+    return firstPrompt;
   }
 
   /**

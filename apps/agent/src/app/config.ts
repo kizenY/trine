@@ -142,7 +142,7 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
     --engine-mode MODE     Codex 权限模式（read-only/workspace/full），仅 --engine codex 时用
   selfcheck       加载全部代码后退出（重启预检用）
 
-env：TRINE_DEFAULT_MODEL  TRINE_MAX_SESSIONS  TRINE_IDLE_TIMEOUT_MS
+env：TRINE_DEFAULT_MODEL  TRINE_MAX_SESSIONS  TRINE_IDLE_TIMEOUT_MS  TRINE_AUTO_TITLE=on（默认关；开=自动给会话起主题标题）
      TRINE_FILES=off（关闭文件查看）  TRINE_FILES_ALLOW=DIR[:DIR...]（会话目录之外允许查看的目录；也可在浏览器里信任，存 files.json）
      TRINE_ENGINES=claude,codex（只启用列出的引擎；默认 claude,codex,gemini）
      TRINE_CODEX_BIN=PATH  TRINE_GEMINI_BIN=PATH（Gemini 引擎用的 agy，默认 PATH 上的 agy）`;
