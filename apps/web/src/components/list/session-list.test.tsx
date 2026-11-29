@@ -361,19 +361,28 @@ describe('工作空间分组', () => {
     expect(pill('o')).toBe('等待批准');
   });
 
-  test('会话行：空闲但有后台任务在跑 → 「后台 N」弱提示；运行中 / 旧 agent 不显示', () => {
+  test('会话行：主回合空闲但后台任务在跑 → pill 换成「后台 N」；运行中 / 等待批准 / 出错优先，旧 agent 不显示', () => {
     render({
       m: {
         a: meta({ sessionId: 'a', state: 'idle', bgRunning: 2 }),
         b: meta({ sessionId: 'b', state: 'running', bgRunning: 1 }),
         c: meta({ sessionId: 'c', state: 'idle' }),
+        s: meta({ sessionId: 's', state: 'stopped', bgRunning: 1 }),
+        w: meta({ sessionId: 'w', state: 'waiting_permission', bgRunning: 1 }),
+        e: meta({ sessionId: 'e', state: 'error', bgRunning: 1 }),
       },
     });
-    const badge = (sid: string) =>
-      $$('session-row').find((r) => r.dataset['sessionId'] === sid)?.querySelector('[data-testid="bg-running-badge"]')?.textContent;
-    expect(badge('a')).toBe('后台 2');
-    expect(badge('b')).toBeUndefined();
-    expect(badge('c')).toBeUndefined();
+    const pill = (sid: string) =>
+      $$('session-row').find((r) => r.dataset['sessionId'] === sid)?.querySelector<HTMLElement>('[data-testid="state-pill"]');
+    expect(pill('a')?.textContent).toBe('后台 2');
+    expect(pill('a')?.dataset['bg']).toBe('true');
+    expect(pill('a')?.dataset['state']).toBe('idle');
+    expect(pill('s')?.textContent).toBe('后台 1');
+    expect(pill('b')?.textContent).toBe('运行中');
+    expect(pill('w')?.textContent).toBe('等待批准');
+    expect(pill('e')?.textContent).toBe('出错');
+    expect(pill('c')?.textContent).toBe('空闲');
+    expect(pill('c')?.dataset['bg']).toBeUndefined();
   });
 
   test('会话行：空闲且有子进程 → 「驻留」；运行中 / 有后台提示 / 无子进程不显示', () => {

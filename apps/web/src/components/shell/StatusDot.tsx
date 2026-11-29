@@ -8,7 +8,7 @@ import { cn } from '@/lib/utils.ts';
 import { waitingLabel } from '@/lib/waiting.ts';
 
 /** 原型 .dot 的五种语义 */
-export type DotTone = 'on' | 'off' | 'run' | 'wait' | 'err' | 'done';
+export type DotTone = 'on' | 'off' | 'run' | 'wait' | 'err' | 'done' | 'bg';
 
 const DOT_TONE: Record<DotTone, string> = {
   on: 'bg-green',
@@ -17,6 +17,8 @@ const DOT_TONE: Record<DotTone, string> = {
   wait: 'bg-amber motion-safe:animate-pulse',
   err: 'bg-red',
   done: 'bg-blue',
+  // 后台任务在跑：比「运行中」慢一拍的脉动，表示活着但主回合不占用
+  bg: 'bg-blue motion-safe:animate-[pulse_2.6s_cubic-bezier(0.4,0,0.6,1)_infinite]',
 };
 
 export function StatusDot({ tone, className }: { tone: DotTone; className?: string }): React.JSX.Element {
@@ -38,22 +40,43 @@ const STATE_PILL: Record<SessionState, { tone: DotTone; label: string; className
   error: { tone: 'err', label: '出错', className: 'bg-red-soft text-red' },
 };
 
+/** 空闲 / 已停止但后台任务在跑时 pill 的外观（展示态，`SessionState` 仍是 idle） */
+const BG_PILL = { tone: 'bg' as const, className: 'bg-blue-soft text-blue' };
+
+/**
+ * 主回合空闲（idle / stopped）且后台任务在跑时，pill 由「后台 N」接管。
+ * 优先级：等待批准 > 运行中 > 后台 N > 空闲；出错保持红色不被盖住。
+ */
+export function bgTakesOverPill(state: SessionState, bgRunning: number | undefined): boolean {
+  return (state === 'idle' || state === 'stopped') && bgRunning !== undefined && bgRunning > 0;
+}
+
 export function StatePill({
   state,
   waitingFor,
+  bgRunning,
   className,
 }: {
   state: SessionState;
   /** 等待态细分（提问 / 计划 / 普通权限）；缺省按普通权限，见 lib/waiting.ts */
   waitingFor?: WaitingFor | undefined;
+  /** 后台在跑的任务数；主回合空闲时 >0 则显示「后台 N」 */
+  bgRunning?: number | undefined;
   className?: string;
 }): React.JSX.Element {
-  const pill = STATE_PILL[state];
-  const label = state === 'waiting_permission' ? waitingLabel(waitingFor) : pill.label;
+  const bg = bgTakesOverPill(state, bgRunning);
+  const pill = bg ? { ...STATE_PILL[state], ...BG_PILL } : STATE_PILL[state];
+  const label = bg
+    ? `后台 ${bgRunning}`
+    : state === 'waiting_permission'
+      ? waitingLabel(waitingFor)
+      : pill.label;
   return (
     <span
       data-testid="state-pill"
       data-state={state}
+      data-bg={bg || undefined}
+      {...(bg ? { title: '主回合空闲（可以继续发消息），子进程里还有后台任务在跑' } : {})}
       className={cn(
         'inline-flex shrink-0 items-center gap-[5px] rounded-full px-2 py-0.5 text-[11px] font-medium',
         pill.className,

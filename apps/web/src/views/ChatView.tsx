@@ -774,12 +774,9 @@ export function ChatView(): React.JSX.Element {
         }
         right={
           <div className="flex shrink-0 items-center gap-1.5">
-            {timeline.state !== null && <StatePill state={timeline.state} waitingFor={waitingFor} />}
-            {/* 空闲但还有后台任务在跑：弱提示，不显示成运行中 */}
-            {!running && bgRunning > 0 && (
-              <span data-testid="bg-running-chip">
-                <ChipLabel title="子进程里还有后台任务在跑">后台 {bgRunning}</ChipLabel>
-              </span>
+            {/* 主回合空闲但后台任务在跑：pill 换成「后台 N」（运行中 / 等待批准优先） */}
+            {(timeline.state !== null || bgRunning > 0) && (
+              <StatePill state={timeline.state ?? 'idle'} waitingFor={waitingFor} bgRunning={bgRunning} />
             )}
             <ExtHeadEntry machineId={machineId} sessionId={sessionId} meta={meta} onOpen={() => setExtOpen(true)} />
             <ChipLabel>
