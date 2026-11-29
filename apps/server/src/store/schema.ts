@@ -192,6 +192,44 @@ const MIGRATIONS: string[] = [
     token_hash TEXT NOT NULL UNIQUE,
     expires_at INTEGER NOT NULL
   );`,
+
+  // ---- v5：parked_frames 主键加 sender_id（c2a 按发送方分子流）----
+  //
+  // c2a 早先全体 client 共用一条 seq 序列，各自的计数器互相撞号（issue #3）；
+  // 改为每台 client 一条子流后（relay_frames / stream_hwm 的 recipient_id 列
+  // 在 c2a 方向存发送方，那两张表结构不用动），不同 client 的 seq 可以相同，
+  // parked 的 (machine, session, seq) 三元坐标就不再唯一：第二台设备的同 seq
+  // 排队帧会被当成「已排过」，撤回 / 过期 / 投递也会认错帧。
+  //
+  // 存量行 sender_id 回填 ''：它们指向的正是按发送方分子流之前落下的
+  // recipient_id = '' 的 c2a 行，坐标照样对得上。
+  `
+  CREATE TABLE parked_frames_v5 (
+    machine_id   TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    -- 排队帧的发送设备（连接身份）；'' = 按发送方分子流之前的历史行
+    sender_id    TEXT NOT NULL DEFAULT '',
+    seq          INTEGER NOT NULL,
+    state        TEXT NOT NULL CHECK (
+                   state IN ('pending', 'delivered', 'recalled', 'expired')
+                 ),
+    parked_at    INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    settled_at   INTEGER,
+    PRIMARY KEY (machine_id, session_id, sender_id, seq)
+  );
+
+  INSERT INTO parked_frames_v5
+    (machine_id, session_id, sender_id, seq, state, parked_at, expires_at, settled_at)
+  SELECT machine_id, session_id, '', seq, state, parked_at, expires_at, settled_at
+  FROM parked_frames;
+
+  DROP TABLE parked_frames;
+  ALTER TABLE parked_frames_v5 RENAME TO parked_frames;
+
+  CREATE INDEX idx_parked_machine_state ON parked_frames (machine_id, state);
+  CREATE INDEX idx_parked_expiry ON parked_frames (state, expires_at);
+  `,
 ];
 
 /** 当前 schema 版本 = 迁移条数 */

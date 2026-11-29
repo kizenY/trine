@@ -436,7 +436,8 @@ describe('web lib · in-process e2e', () => {
     await pair();
     const sid = await createSession();
     await chat(sid, 'one');
-    const hwm = server.store.maxSeq('mbp', sid, 'c2a', undefined)!;
+    // c2a 按发送方分子流（issue #3）：读本设备那条子流的高水位
+    const hwm = server.store.maxSeq('mbp', sid, 'c2a', client.deviceId!)!;
     expect(hwm).toBeGreaterThan(0);
 
     client.resetOutSeq('mbp', sid);
@@ -446,7 +447,7 @@ describe('web lib · in-process e2e', () => {
     expect(clientLogs.some((l) => l.includes('[outbox] seq 失配自愈'))).toBe(true);
     expect(clientLogs.some((l) => l.includes('放弃自愈'))).toBe(false);
     // 重发帧的 seq 接在服务端高水位之后，且只有一份 user.message 回显
-    expect(server.store.maxSeq('mbp', sid, 'c2a', undefined)).toBe(hwm + 1);
+    expect(server.store.maxSeq('mbp', sid, 'c2a', client.deviceId!)).toBe(hwm + 1);
     expect(entries(sid).filter((e) => e.kind === 'user' && e.text === 'healed')).toHaveLength(1);
     // 之后不再撞
     const before = clientLogs.length;

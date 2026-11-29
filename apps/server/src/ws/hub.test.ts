@@ -253,7 +253,9 @@ describe('身份与方向', () => {
 
     const client = connectClient();
     hub.handleRaw(client, relay({ seq: 1 }));
-    expect(store.getFrame('mbp', 's1', 'c2a', 1)).not.toBeNull();
+    // c2a 落在发送方（连接身份）的子流上
+    expect(store.getFrame('mbp', 's1', 'c2a', 1, 'phone')).not.toBeNull();
+    expect(store.getFrame('mbp', 's1', 'c2a', 1)).toBeNull();
   });
 
   test('park.recall 只接受 client 发出', () => {
@@ -810,7 +812,7 @@ describe('agent 离线排队', () => {
     const agent = connectAgent();
     expect(agent.ws.ofType('relay').map((f) => f.seq)).toEqual([1, 2]);
     expect(hub.parked.pendingCount('mbp', clock)).toBe(0);
-    expect(hub.parked.get('mbp', 's1', 1)!.state).toBe('delivered');
+    expect(hub.parked.get('mbp', 's1', 1, 'phone')!.state).toBe('delivered');
   });
 
   test('agent 上线投递后 client 收到 parked.count 归零', () => {
@@ -828,7 +830,7 @@ describe('agent 离线排队', () => {
     store.db.query('DELETE FROM relay_frames').run();
 
     connectAgent();
-    expect(hub.parked.get('mbp', 's1', 1)!.state).toBe('expired');
+    expect(hub.parked.get('mbp', 's1', 1, 'phone')!.state).toBe('expired');
   });
 });
 
@@ -849,7 +851,7 @@ describe('park.recall 撤回', () => {
 
     const agent = connectAgent();
     expect(agent.ws.ofType('relay')).toHaveLength(0);
-    expect(hub.parked.get('mbp', 's1', 4)!.state).toBe('recalled');
+    expect(hub.parked.get('mbp', 's1', 4, 'phone')!.state).toBe('recalled');
   });
 
   test('重复撤回幂等：第二次 effective=false 且不报错', () => {
@@ -890,7 +892,7 @@ describe('park.recall 撤回', () => {
     const client = connectClient();
     hub.handleRaw(client, relay({ seq: 4 }));
     connectAgent();
-    expect(hub.parked.get('mbp', 's1', 4)!.state).toBe('delivered');
+    expect(hub.parked.get('mbp', 's1', 4, 'phone')!.state).toBe('delivered');
 
     expect(
       hub.handleRaw(
@@ -903,7 +905,7 @@ describe('park.recall 撤回', () => {
         }),
       ),
     ).toEqual({ kind: 'recalled', effective: false });
-    expect(hub.parked.get('mbp', 's1', 4)!.state).toBe('delivered');
+    expect(hub.parked.get('mbp', 's1', 4, 'phone')!.state).toBe('delivered');
   });
 
   test('撤回后广播新的 parked.count', () => {
@@ -1401,7 +1403,7 @@ describe('定期清理', () => {
     clock += config.parkedTtlMs + 1;
     const result = hub.sweep();
     expect(result.parkedExpired).toBe(1);
-    expect(hub.parked.get('mbp', 's1', 1)!.state).toBe('expired');
+    expect(hub.parked.get('mbp', 's1', 1, 'phone')!.state).toBe('expired');
     expect(client.ws.ofType('parked.count').at(-1)!.parkedCount).toBe(0);
   });
 
@@ -1415,7 +1417,7 @@ describe('定期清理', () => {
     // sweep 扫得到它，可它已是 delivered，绝不能被改成 expired
     clock = deliveredAt + config.parkedTtlMs;
     expect(hub.sweep().parkedExpired).toBe(0);
-    expect(hub.parked.get('mbp', 's1', 1)!.state).toBe('delivered');
+    expect(hub.parked.get('mbp', 's1', 1, 'phone')!.state).toBe('delivered');
   });
 
   test('结算记录再过一个 TTL 周期后才被清走（够 client 回来问明白）', () => {
@@ -1427,12 +1429,12 @@ describe('定期清理', () => {
     // 结算后不足一个 TTL：记录还在
     clock = deliveredAt + config.parkedTtlMs;
     expect(hub.sweep().settledPurged).toBe(0);
-    expect(hub.parked.get('mbp', 's1', 1)!.state).toBe('delivered');
+    expect(hub.parked.get('mbp', 's1', 1, 'phone')!.state).toBe('delivered');
 
     // 超过一个 TTL：purgeSettled 清走
     clock = deliveredAt + config.parkedTtlMs + 1;
     expect(hub.sweep().settledPurged).toBe(1);
-    expect(hub.parked.get('mbp', 's1', 1)).toBeNull();
+    expect(hub.parked.get('mbp', 's1', 1, 'phone')).toBeNull();
   });
 
   test('超留存期的 relay 帧被清理', () => {
@@ -1788,5 +1790,180 @@ describe('连接注册表', () => {
       dir: 'a2c',
       targets: 0,
     });
+  });
+});
+
+describe('c2a 按发送方分子流（issue #3）', () => {
+  /** 一帧 sync.request（agent 补 c2a 用） */
+  function syncRequest(over: Partial<Extract<TransportFrame, { type: 'sync.request' }>> = {}) {
+    return encodeTransportFrame({
+      type: 'sync.request',
+      machineId: 'mbp',
+      sinceSeq: 0,
+      ...over,
+    } as TransportFrame);
+  }
+
+  test('两台 client 各用自己的计数器交替发机器级与会话级帧，互不撞号', () => {
+    const agent = connectAgent();
+    const phone = connectClient('phone');
+    const tablet = connectClient('tablet');
+    for (let seq = 1; seq <= 3; seq++) {
+      for (const client of [phone, tablet]) {
+        for (const sessionId of [undefined, 's1']) {
+          const out = hub.handleRaw(
+            client,
+            relay({ seq, sessionId, ciphertext: `${client.deviceId}-${sessionId ?? 'm'}-${seq}` }),
+          );
+          expect(out).toEqual({ kind: 'relayed', dir: 'c2a', targets: 1 });
+        }
+      }
+    }
+    expect(phone.ws.ofType('relay.reject')).toHaveLength(0);
+    expect(tablet.ws.ofType('relay.reject')).toHaveLength(0);
+    expect(agent.ws.ofType('relay')).toHaveLength(12);
+    expect(store.streamHwm('mbp', undefined, 'c2a', 'phone')).toBe(3);
+    expect(store.streamHwm('mbp', 's1', 'c2a', 'tablet')).toBe(3);
+  });
+
+  test('同一台 client 自己的计数器落后仍被拒，expectedAfter 是自己子流的高水位', () => {
+    connectAgent();
+    const phone = connectClient('phone');
+    const tablet = connectClient('tablet');
+    hub.handleRaw(tablet, relay({ seq: 50, ciphertext: 'T50' }));
+    hub.handleRaw(phone, relay({ seq: 2, ciphertext: 'P2' }));
+    hub.handleRaw(phone, relay({ seq: 2, ciphertext: 'P2-other' }));
+    // 被 tablet 的 50 推高的不是 phone 的基线
+    expect(phone.ws.ofType('relay.reject')).toEqual([
+      expect.objectContaining({ seq: 2, reason: 'seq_not_monotonic', expectedAfter: 2 }),
+    ]);
+  });
+
+  test('agent 带 senderDeviceId 补发：只回那台 client 的子流', () => {
+    const phone = connectClient('phone');
+    const tablet = connectClient('tablet');
+    hub.handleRaw(phone, relay({ seq: 1, ciphertext: 'P1' }));
+    hub.handleRaw(phone, relay({ seq: 2, ciphertext: 'P2' }));
+    hub.handleRaw(tablet, relay({ seq: 1, ciphertext: 'T1' }));
+    const agent = connectAgent();
+    agent.ws.clear();
+
+    hub.handleRaw(agent, syncRequest({ sessionId: 's1', sinceSeq: 1, senderDeviceId: 'phone' }));
+    expect(agent.ws.ofType('relay').map((f) => f.ciphertext)).toEqual(['P2']);
+    expect(agent.ws.ofType('sync.done')[0]).toMatchObject({ sessionId: 's1', upTo: 2 });
+  });
+
+  test('旧 agent 不带 senderDeviceId：逐子流补全部发送方，同 seq 的帧不在分页边界上丢失', () => {
+    // phone 造 1000 帧（正好一批的上限），tablet 只有 seq=1000 一帧：
+    // 跨子流按 seq 分页的话，第一批截在 phone 的 1000 上，cursor=1000，
+    // 第二批 `seq > 1000` 就把 tablet 的 1000 跳过了
+    for (let seq = 1; seq <= 1000; seq++) {
+      store.appendRelayFrame({
+        machineId: 'mbp', sessionId: 's1', recipientDeviceId: undefined, senderDeviceId: 'phone',
+        seq, dir: 'c2a', nonce: 'N', ciphertext: `P${seq}`, pushHint: null, createdAt: clock,
+      });
+    }
+    store.appendRelayFrame({
+      machineId: 'mbp', sessionId: 's1', recipientDeviceId: undefined, senderDeviceId: 'tablet',
+      seq: 1000, dir: 'c2a', nonce: 'N', ciphertext: 'T1000', pushHint: null, createdAt: clock,
+    });
+    const agent = connectAgent();
+    agent.ws.clear();
+
+    hub.handleRaw(agent, syncRequest({ sessionId: 's1', sinceSeq: 0 }));
+    const resent = agent.ws.ofType('relay').map((f) => f.ciphertext);
+    expect(resent).toHaveLength(1001);
+    expect(resent).toContain('T1000');
+    expect(agent.ws.ofType('sync.done')[0]).toMatchObject({ upTo: 1000 });
+  });
+
+  test('client 的 sync.request 带 senderDeviceId 直接拒', () => {
+    const phone = connectClient('phone');
+    expect(hub.handleRaw(phone, syncRequest({ senderDeviceId: 'tablet' }))).toEqual({
+      kind: 'rejected',
+      reason: 'sender_not_allowed',
+    });
+  });
+
+  test('agent 离线时两台 client 同 seq 的排队帧各排各的；撤回只动自己的', () => {
+    const phone = connectClient('phone');
+    const tablet = connectClient('tablet');
+    expect(hub.handleRaw(phone, relay({ seq: 1, ciphertext: 'P1' }))).toEqual({ kind: 'parked', seq: 1 });
+    expect(hub.handleRaw(tablet, relay({ seq: 1, ciphertext: 'T1' }))).toEqual({ kind: 'parked', seq: 1 });
+    expect(hub.parked.pendingCount('mbp', clock)).toBe(2);
+
+    // tablet 撤回 seq=1：phone 那条同 seq 的不受影响
+    hub.handleRaw(
+      tablet,
+      encodeTransportFrame({ type: 'park.recall', machineId: 'mbp', sessionId: 's1', seq: 1 }),
+    );
+    expect(hub.parked.get('mbp', 's1', 1, 'tablet')!.state).toBe('recalled');
+    expect(hub.parked.get('mbp', 's1', 1, 'phone')!.state).toBe('pending');
+
+    const agent = connectAgent();
+    expect(agent.ws.ofType('relay').map((f) => f.ciphertext)).toEqual(['P1']);
+    expect(hub.parked.get('mbp', 's1', 1, 'phone')!.state).toBe('delivered');
+  });
+
+  test('park.expired 只发给排队帧的发送设备', () => {
+    const phone = connectClient('phone');
+    const tablet = connectClient('tablet');
+    hub.handleRaw(phone, relay({ seq: 1, ciphertext: 'P1' }));
+    hub.handleRaw(tablet, relay({ seq: 1, ciphertext: 'T1' }));
+    hub.handleRaw(tablet, relay({ seq: 2, ciphertext: 'T2' }));
+    phone.ws.clear();
+    tablet.ws.clear();
+
+    clock += config.parkedTtlMs + 1;
+    hub.sweep();
+    // 广播的话 phone 会收到 tablet 的 seq=1，误把自己那条同 seq 的标失败
+    expect(phone.ws.ofType('park.expired').map((f) => f.seq)).toEqual([1]);
+    expect(tablet.ws.ofType('park.expired').map((f) => f.seq).sort()).toEqual([1, 2]);
+  });
+
+  test('升级前排队的帧（sender 为空）原设备仍能撤回；自己有同 seq 的行时只动自己的', () => {
+    store.appendRelayFrame({
+      machineId: 'mbp', sessionId: 's1', recipientDeviceId: undefined,
+      seq: 7, dir: 'c2a', nonce: 'N', ciphertext: 'LEGACY', pushHint: null, createdAt: clock,
+    });
+    hub.parked.park('mbp', 's1', 7, clock);
+    const phone = connectClient('phone');
+    const recall = (seq: number) =>
+      encodeTransportFrame({ type: 'park.recall', machineId: 'mbp', sessionId: 's1', seq });
+    expect(hub.handleRaw(phone, recall(7))).toEqual({ kind: 'recalled', effective: true });
+    expect(hub.parked.get('mbp', 's1', 7)!.state).toBe('recalled');
+    const agent = connectAgent();
+    expect(agent.ws.ofType('relay')).toHaveLength(0);
+  });
+
+  test('agent 按发送方补发时一并补升级前共享子流里还没送到的帧', () => {
+    // 升级前旧 relay 落了库、还没送到 agent 的帧（设备维度为 ''）
+    for (const [seq, text] of [[8, 'OLD8'], [9, 'OLD9']] as const) {
+      store.appendRelayFrame({
+        machineId: 'mbp', sessionId: undefined, recipientDeviceId: undefined,
+        seq, dir: 'c2a', nonce: 'N', ciphertext: text, pushHint: null, createdAt: clock,
+      });
+    }
+    const agent = connectAgent();
+    agent.ws.clear();
+    // agent 已见 phone 的 8：共享子流里 9 补回来，8 不重发
+    hub.handleRaw(agent, syncRequest({ sinceSeq: 8, senderDeviceId: 'phone' }));
+    expect(agent.ws.ofType('relay').map((f) => f.ciphertext)).toEqual(['OLD9']);
+    agent.ws.clear();
+    // 从没见过的发送方（sinceSeq=0）不重放整条共享子流
+    hub.handleRaw(agent, syncRequest({ sinceSeq: 0, senderDeviceId: 'tablet' }));
+    expect(agent.ws.ofType('relay')).toHaveLength(0);
+  });
+
+  test('按发送方分子流之前的历史排队帧（sender 为空）照常投递', () => {
+    // 升级前落下的 c2a 行与排队记录：设备维度都是 ''
+    store.appendRelayFrame({
+      machineId: 'mbp', sessionId: 's1', recipientDeviceId: undefined,
+      seq: 7, dir: 'c2a', nonce: 'N', ciphertext: 'LEGACY', pushHint: null, createdAt: clock,
+    });
+    hub.parked.park('mbp', 's1', 7, clock);
+    const agent = connectAgent();
+    expect(agent.ws.ofType('relay').map((f) => f.ciphertext)).toEqual(['LEGACY']);
+    expect(hub.parked.get('mbp', 's1', 7)!.state).toBe('delivered');
   });
 });

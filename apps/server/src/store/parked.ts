@@ -24,6 +24,12 @@
  */
 import type { ParkedRow, ParkedState, Store } from './index.ts';
 
+/** 发送方维度为空：按发送方分子流之前排的队（schema.ts v5 的回填值） */
+export const NO_SENDER = '';
+
+const COLUMNS =
+  'machine_id, session_id, sender_id, seq, state, parked_at, expires_at, settled_at';
+
 /** 终态集合：进去就出不来 */
 export const TERMINAL_STATES: ReadonlySet<ParkedState> = new Set([
   'delivered',
@@ -51,14 +57,19 @@ export class ParkedQueue {
   /**
    * 把一帧排入队列。已存在同坐标记录时不覆盖（幂等）——重复的 relay
    * 复推不该刷新 TTL，否则客户端不断重发即可无限延长过期时间。
+   *
+   * 坐标是 (machineId, sessionId, senderId, seq)：c2a 按发送方分子流后，
+   * 不同 client 的 seq 可以相同（schema.ts v5）。`senderId` 是发送连接的
+   * 已认证 deviceId；省略 = '' 的历史行（只有测试与旧数据会走到）。
    */
   park(
     machineId: string,
     sessionId: string,
     seq: number,
     now = Date.now(),
+    senderId: string = NO_SENDER,
   ): ParkResult | { parked: false; row: null; reason: 'quota_exceeded' } {
-    const existing = this.get(machineId, sessionId, seq);
+    const existing = this.get(machineId, sessionId, seq, senderId);
     if (existing) return { parked: false, row: existing };
 
     if (this.pendingCount(machineId, now) >= this.maxPerMachine) {
@@ -69,21 +80,26 @@ export class ParkedQueue {
     this.db
       .query(
         `INSERT INTO parked_frames
-           (machine_id, session_id, seq, state, parked_at, expires_at, settled_at)
-         VALUES (?, ?, ?, 'pending', ?, ?, NULL)`,
+           (machine_id, session_id, sender_id, seq, state, parked_at, expires_at, settled_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL)`,
       )
-      .run(machineId, sessionId, seq, now, expiresAt);
-    return { parked: true, row: this.get(machineId, sessionId, seq)! };
+      .run(machineId, sessionId, senderId, seq, now, expiresAt);
+    return { parked: true, row: this.get(machineId, sessionId, seq, senderId)! };
   }
 
-  get(machineId: string, sessionId: string, seq: number): ParkedRow | null {
+  get(
+    machineId: string,
+    sessionId: string,
+    seq: number,
+    senderId: string = NO_SENDER,
+  ): ParkedRow | null {
     const row = this.db
       .query(
-        `SELECT machine_id, session_id, seq, state, parked_at, expires_at, settled_at
+        `SELECT ${COLUMNS}
          FROM parked_frames
-         WHERE machine_id = ? AND session_id = ? AND seq = ?`,
+         WHERE machine_id = ? AND session_id = ? AND sender_id = ? AND seq = ?`,
       )
-      .get(machineId, sessionId, seq) as Record<string, unknown> | null;
+      .get(machineId, sessionId, senderId, seq) as Record<string, unknown> | null;
     return row ? toRow(row) : null;
   }
 
@@ -91,7 +107,7 @@ export class ParkedQueue {
   pending(machineId: string, now = Date.now()): ParkedRow[] {
     const rows = this.db
       .query(
-        `SELECT machine_id, session_id, seq, state, parked_at, expires_at, settled_at
+        `SELECT ${COLUMNS}
          FROM parked_frames
          WHERE machine_id = ? AND state = 'pending' AND expires_at > ?
          ORDER BY parked_at ASC, seq ASC`,
@@ -121,13 +137,15 @@ export class ParkedQueue {
     seq: number,
     state: ParkedState,
     now: number,
+    senderId: string,
   ): boolean {
     const changes = this.db
       .query(
         `UPDATE parked_frames SET state = ?, settled_at = ?
-         WHERE machine_id = ? AND session_id = ? AND seq = ? AND state = 'pending'`,
+         WHERE machine_id = ? AND session_id = ? AND sender_id = ? AND seq = ?
+           AND state = 'pending'`,
       )
-      .run(state, now, machineId, sessionId, seq).changes;
+      .run(state, now, machineId, sessionId, senderId, seq).changes;
     return changes > 0;
   }
 
@@ -137,8 +155,9 @@ export class ParkedQueue {
     sessionId: string,
     seq: number,
     now = Date.now(),
+    senderId: string = NO_SENDER,
   ): boolean {
-    return this.settle(machineId, sessionId, seq, 'delivered', now);
+    return this.settle(machineId, sessionId, seq, 'delivered', now, senderId);
   }
 
   /** 单条判过期（如密文已被 relay TTL 清掉，投不出去了）；已是终态则无操作 */
@@ -147,8 +166,9 @@ export class ParkedQueue {
     sessionId: string,
     seq: number,
     now = Date.now(),
+    senderId: string = NO_SENDER,
   ): boolean {
-    return this.settle(machineId, sessionId, seq, 'expired', now);
+    return this.settle(machineId, sessionId, seq, 'expired', now, senderId);
   }
 
   /**
@@ -156,14 +176,16 @@ export class ParkedQueue {
    *
    * 幂等语义（transport.ts 明确要求）：记录不存在、或已投递/已过期/已撤回，
    * 一律静默返回 false，不报错——client 重连后重发 recall 是常态。
+   * `senderId` 取请求连接的身份：一台 client 只能撤回自己排的帧。
    */
   recall(
     machineId: string,
     sessionId: string,
     seq: number,
     now = Date.now(),
+    senderId: string = NO_SENDER,
   ): boolean {
-    return this.settle(machineId, sessionId, seq, 'recalled', now);
+    return this.settle(machineId, sessionId, seq, 'recalled', now, senderId);
   }
 
   /**
@@ -177,7 +199,7 @@ export class ParkedQueue {
     return this.db.transaction(() => {
       const rows = this.db
         .query(
-          `SELECT machine_id, session_id, seq, state, parked_at, expires_at, settled_at
+          `SELECT ${COLUMNS}
            FROM parked_frames
            WHERE state = 'pending' AND expires_at <= ?`,
         )
@@ -208,6 +230,7 @@ function toRow(row: Record<string, unknown>): ParkedRow {
   return {
     machineId: row.machine_id as string,
     sessionId: row.session_id as string,
+    senderId: row.sender_id as string,
     seq: row.seq as number,
     state: row.state as ParkedState,
     parkedAt: row.parked_at as number,

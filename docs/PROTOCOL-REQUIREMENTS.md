@@ -297,6 +297,11 @@ agent 侧所有产出 SessionMeta 的出口（list、session.created、session.u
 ## 5. 连接与异常
 
 - client↔server WS：断线重连（指数退避），重连后按 `seq` 请求补发：`sync.request { sessionId, sinceSeq }`†
+- seq 子流：每条流（机器级 + 每个会话）在服务端再按设备分子流，各子流各自单调、seq 互不相干。a2c 按**收件人**分（agent 对每个已配对 client 各 seal 一份）；c2a 按**发送方**分（服务端取连接的已认证 deviceId，帧上不自报）。早先 c2a 全体 client 共用一条序列，多台同时在线时计数器互相撞号，交替发送每次切换都被拒一次、竞争激烈时整批帧在自愈中被放弃（issue #3）
+  - agent 补 c2a：对有过往来的每条流，按 (流 × 发送方) 各发一条 `sync.request`，带 `senderDeviceId`†与该发送方自己的游标；该流上已配对但还没收到过一帧的设备也问一条（`sinceSeq: 0`）。省略 `senderDeviceId`（旧 agent）时服务端补该流全部发送方子流里 `seq > sinceSeq` 的帧（逐子流分页）。client 发的 `sync.request` 带 `senderDeviceId` 会被拒
+  - 离线排队按 (机器, 会话, 发送方, seq) 定位：`park.recall` 只能撤回自己排的帧，`park.expired` 只发给该帧的发送设备
+  - 升级衔接：每台 client 的新子流以升级前共享流的高水位为起点——各 client 在切换后至多被拒一次、跳号到共享高水位之后，此后互不影响；这样回退了的计数器仍会被拒（不会被 agent 当重放静默丢弃），新 seq 也不会与升级前的排队帧撞号。升级前的排队帧（发送方未知）原设备仍可撤回，过期告知仍广播；带 `senderDeviceId` 且 `sinceSeq > 0` 的补发请求会一并补升级前共享子流里还没送到的帧
+  - 互操作：**先升服务端，再升 agent**。新 agent + 旧服务端：每条请求都退化为补整条共享流，多出的按发送方游标丢弃，正确但流量大。新服务端 + 旧 agent：旧 agent 的 sinceSeq 是全部已知发送方游标的最小值，新配对设备（子流 seq 低）在 agent 断线期间发的机器级帧可能补不回来，升级 agent 后消除
 - `error.transient` — 瞬时错误 + 自动 resume 中：`{ attempt, reason }`（一行痕迹）
 - `error.fatal` — `{ kind: quota|auth|config|…, message, retryAt?（额度重置时间）}`
   - `retryAt` 支撑「14:30 后自动续跑」按钮 → 对应指令 `run.resumeAt`（client→agent）
