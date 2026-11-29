@@ -86,7 +86,10 @@ import type {
 // - 0.31.0 起引擎可自动更新（machine.engine.autoupdate.set，`~/.trine/engine-auto-update.json`，
 //   EngineSummary.autoUpdate 有无即能力位）；扩展执行计划确认时可改新会话的引擎配置与首条消息
 //   （ext.action.commit.edits，MachineInfo.extensions.planEdit），扩展建会话可走 Codex
-export const AGENT_VERSION = '0.31.0';
+// - 0.32.0 起支持 Gemini 引擎（Antigravity CLI 的 `agy acp`，engines[] 里 id `gemini`）；协议不变
+// - 0.32.1 起重连补发按 (流 × 发送方) 各发 sync.request，带 senderDeviceId（服务端的 c2a 按发送方
+//   分子流，issue #3）；旧服务端忽略该字段，补发多一些但仍正确
+export const AGENT_VERSION = '0.32.1';
 
 export function buildMachineInfo(input: {
   name: string;

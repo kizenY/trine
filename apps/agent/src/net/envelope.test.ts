@@ -301,20 +301,24 @@ describe('seq 单调游标（挡原样重放）', () => {
     expect(new SeqCursors().lastSeen('phone', 's1')).toBe(0);
   });
 
-  test('minLastSeen 取某流跨全部发送方的最小值（c2a 单条 sync 用）', () => {
+  test('entries 按 (发送方, 流) 列出各自的游标（c2a 按发送方分子流后逐条 sync 用）', () => {
     const cursors = new SeqCursors();
-    // c2a 是共享流，两个发送方都写机器级序列，各自游标不同
+    expect(cursors.entries()).toEqual([]);
+    // 两个发送方各写一条机器级子流，seq 互不相干
     cursors.accept('phone', undefined, 7);
     cursors.accept('tablet', undefined, 3);
-    // 取最小 → 一条 sync.request 就能把谁漏的都补回来，整条流只重放一次
-    expect(cursors.minLastSeen(undefined)).toBe(3);
-
-    // 会话级流各自独立统计
     cursors.accept('phone', 's1', 10);
     cursors.accept('tablet', 's1', 12);
-    expect(cursors.minLastSeen('s1')).toBe(10);
-    // 机器级不受会话级影响
-    expect(cursors.minLastSeen(undefined)).toBe(3);
+    cursors.accept('tablet', 's1', 13);
+    const sorted = cursors
+      .entries()
+      .sort((a, b) => `${a.senderDeviceId}/${a.sessionId ?? ''}`.localeCompare(`${b.senderDeviceId}/${b.sessionId ?? ''}`));
+    expect(sorted).toEqual([
+      { senderDeviceId: 'phone', sessionId: undefined, seq: 7 },
+      { senderDeviceId: 'phone', sessionId: 's1', seq: 10 },
+      { senderDeviceId: 'tablet', sessionId: undefined, seq: 3 },
+      { senderDeviceId: 'tablet', sessionId: 's1', seq: 13 },
+    ]);
   });
 
   test('snapshot/restore 往返保持游标；restore 只进不退且跳过坏条目', () => {
@@ -344,30 +348,12 @@ describe('seq 单调游标（挡原样重放）', () => {
     expect(restored.accept('phone', undefined, 3)).toBe(true);
   });
 
-  test('sessionIds 列出出现过的流（去重，机器级为 undefined）', () => {
+  test('entries 按分隔符切开 key，deviceId 尾串不会被当成 sessionId', () => {
     const cursors = new SeqCursors();
-    expect(cursors.sessionIds()).toEqual([]);
-    cursors.accept('phone', 's1', 1);
-    cursors.accept('tablet', 's1', 4);
-    cursors.accept('phone', undefined, 2);
-    cursors.accept('phone', 's2', 1);
-    const ids = cursors.sessionIds();
-    expect(ids).toHaveLength(3);
-    expect(ids).toContain('s1');
-    expect(ids).toContain('s2');
-    expect(ids).toContain(undefined);
-  });
-
-  test('minLastSeen 没有匹配记录时为 0', () => {
-    expect(new SeqCursors().minLastSeen(undefined)).toBe(0);
-    expect(new SeqCursors().minLastSeen('s1')).toBe(0);
-  });
-
-  test('minLastSeen 精确按分隔符切 sessionId，不被 deviceId 尾串误命中', () => {
-    const cursors = new SeqCursors();
-    // deviceId 恰好以目标 sessionId 结尾——endsWith 会误命中，切分则不会
+    // deviceId 恰好以某个 sessionId 结尾：按 NUL 切分，不会串段
     cursors.accept('devs1', undefined, 5);
     cursors.accept('phone', 's1', 9);
-    expect(cursors.minLastSeen('s1')).toBe(9);
+    expect(cursors.entries()).toContainEqual({ senderDeviceId: 'devs1', sessionId: undefined, seq: 5 });
+    expect(cursors.entries()).toContainEqual({ senderDeviceId: 'phone', sessionId: 's1', seq: 9 });
   });
 });

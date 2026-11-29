@@ -548,7 +548,7 @@ function AttachmentSettings(): React.JSX.Element {
       </div>
       <div className="text-text-3 text-[11px] tracking-[0.05em] uppercase">图片压缩</div>
       <p className="text-text-3 text-xs">
-        超过阈值的图片先在浏览器里缩到长边 2000px 再上传，省流量也更快；不压缩时大图由 agent 交给 Claude 自己读取缩放。
+        超过阈值的图片先在浏览器里缩到长边 2000px 再上传，省流量也更快；不压缩时大图由 agent 交给引擎自己读取缩放。
       </p>
       <div className="flex flex-wrap gap-1.5">
         {COMPRESS_OPTIONS.map((opt) => (
@@ -752,7 +752,9 @@ function SessionDefaults(): React.JSX.Element {
 
   return (
     <section className="flex flex-col gap-2" data-testid="session-defaults">
-      <h3 className="mb-1 font-medium">Claude Code</h3>
+      <h3 className="mb-1 font-medium">
+        <EngineName engineId={CLAUDE_ENGINE_ID} name="Claude Code" className="gap-1.5" iconClassName="size-4" />
+      </h3>
       <div className="text-text-3 text-[11px] tracking-[0.05em] uppercase">模型</div>
       <div className="flex flex-wrap gap-1.5">
         {chips.map((m) => (

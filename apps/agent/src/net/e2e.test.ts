@@ -44,6 +44,8 @@ let dir: string;
 let agent: AgentNode;
 /** agent 收到的入站事件 */
 let inbound: { event: ClientToAgentEvent; sender: Recipient }[];
+/** agent 丢弃的入站帧（原因 + 细节） */
+let dropped: string[];
 
 beforeAll(async () => {
   await sodiumReady();
@@ -52,6 +54,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'trine-e2e-'));
   inbound = [];
+  dropped = [];
   server = await startServer({
     port: 0,
     hostname: '127.0.0.1',
@@ -69,6 +72,7 @@ beforeEach(async () => {
     machineId: 'mbp',
     name: 'Test MBP',
     onEvent: (event, sender) => inbound.push({ event, sender }),
+    onInboundDropped: (failure, detail) => dropped.push(`${failure} ${detail}`),
   });
 });
 
@@ -492,8 +496,8 @@ describe('接线层依赖的钩子', () => {
     });
     await settle(80);
     expect(inbound).toHaveLength(4);
-    expect(agent.cursors.minLastSeen('s1')).toBe(3);
-    expect(agent.cursors.minLastSeen(undefined)).toBe(1);
+    expect(agent.cursors.lastSeen('phone', 's1')).toBe(3);
+    expect(agent.cursors.lastSeen('phone', undefined)).toBe(1);
 
     // 服务端处理 sync.request 时会把 sinceSeq 记进 stream_cursors——
     // 用它当「服务端确实收到了哪条 sync.request」的观测点
@@ -511,6 +515,112 @@ describe('接线层依赖的钩子', () => {
     await settle(80);
     expect(inbound).toHaveLength(4);
     phone.close();
+  });
+
+  test('两台 client 各用自己的 seq；重连后按发送方补发，不重放别人的帧（issue #3）', async () => {
+    const first = await pairSuccessfully('phone');
+    first.client.close();
+    const session = agent.startPairing();
+    const tabletPairing = new MockClient('tablet', server.port);
+    await tabletPairing.connectForPairing();
+    await settle();
+    const scanned = tabletPairing.scan(session.payload);
+    tabletPairing.sendPairBegin(scanned.pairingToken);
+    await settle();
+    await agent.confirmPairing(session.pairingToken);
+    await tabletPairing.wait('pair.confirm');
+    tabletPairing.close();
+    await settle();
+
+    const connect = async (deviceId: string, keys: MockClient): Promise<MockClient> => {
+      const c = new MockClient(deviceId, server.port);
+      Object.assign(c, {
+        signKeys: keys.signKeys,
+        boxKeys: keys.boxKeys,
+        agentBoxPubKey: keys.agentBoxPubKey,
+      });
+      await c.connectAsClient();
+      return c;
+    };
+    const phone = await connect('phone', first.client);
+    const tablet = await connect('tablet', tabletPairing);
+    await settle();
+
+    const listRequest = (seq: number) =>
+      ({ type: 'session.list.request', ts: Date.now(), seq, dir: 'c2a', reqId: `r${seq}` }) as const;
+    // phone 机器级发到 5，tablet 只发了 1：两条序列各走各的，互不撞号
+    for (let seq = 1; seq <= 5; seq++) phone.sendEvent(listRequest(seq));
+    tablet.sendEvent(listRequest(1));
+    await settle(80);
+    expect(inbound).toHaveLength(6);
+    expect(phone.ofType('relay.reject')).toHaveLength(0);
+    expect(tablet.ofType('relay.reject')).toHaveLength(0);
+
+    // agent 断线期间 tablet 又发了一帧：机器级不排队，只落在 tablet 的子流里
+    agent.disconnect();
+    await settle();
+    tablet.sendEvent(listRequest(2));
+    await settle();
+    await agent.connect();
+    await settle(80);
+
+    // 按发送方补发：补回 tablet 的 2；phone 的 2..5 不会被重放（共享最小游标的旧做法会）
+    expect(inbound).toHaveLength(7);
+    expect(inbound[6]!.sender.deviceId).toBe('tablet');
+    expect(dropped).toEqual([]);
+    phone.close();
+    tablet.close();
+  });
+
+  test('已配对但还没发过帧的设备：它在 agent 断线期间的机器级帧重连后也补得回来', async () => {
+    const first = await pairSuccessfully('phone');
+    first.client.close();
+    const session = agent.startPairing();
+    const tabletPairing = new MockClient('tablet', server.port);
+    await tabletPairing.connectForPairing();
+    await settle();
+    tabletPairing.sendPairBegin(tabletPairing.scan(session.payload).pairingToken);
+    await settle();
+    await agent.confirmPairing(session.pairingToken);
+    await tabletPairing.wait('pair.confirm');
+    tabletPairing.close();
+    await settle();
+
+    const phone = new MockClient('phone', server.port);
+    Object.assign(phone, {
+      signKeys: first.client.signKeys,
+      boxKeys: first.client.boxKeys,
+      agentBoxPubKey: first.client.agentBoxPubKey,
+    });
+    await phone.connectAsClient();
+    const tablet = new MockClient('tablet', server.port);
+    Object.assign(tablet, {
+      signKeys: tabletPairing.signKeys,
+      boxKeys: tabletPairing.boxKeys,
+      agentBoxPubKey: tabletPairing.agentBoxPubKey,
+    });
+    await tablet.connectAsClient();
+    await settle();
+
+    const listRequest = (seq: number) =>
+      ({ type: 'session.list.request', ts: Date.now(), seq, dir: 'c2a', reqId: `r${seq}` }) as const;
+    // 只有 phone 在机器级流上有过往来
+    phone.sendEvent(listRequest(1));
+    await settle(80);
+    expect(inbound).toHaveLength(1);
+
+    agent.disconnect();
+    await settle();
+    // tablet 头一次发机器级帧时 agent 正好断线：机器级不排队，只落在 tablet 的子流
+    tablet.sendEvent(listRequest(1));
+    await settle();
+    await agent.connect();
+    await settle(80);
+
+    expect(inbound).toHaveLength(2);
+    expect(inbound[1]!.sender.deviceId).toBe('tablet');
+    phone.close();
+    tablet.close();
   });
 
   test('onOpen 在每次接入后触发，且在本层补发请求之后', async () => {

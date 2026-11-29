@@ -28,8 +28,8 @@ import type { AuthService } from '../auth/index.ts';
 import type { ServerConfig } from '../config.ts';
 import type { PushDispatcher } from '../push/index.ts';
 import type { WebPushService } from '../push/webpush.ts';
-import { ParkedQueue } from '../store/parked.ts';
-import type { FrameDir, Store } from '../store/index.ts';
+import { NO_SENDER, ParkedQueue } from '../store/parked.ts';
+import { NO_RECIPIENT, type FrameDir, type ParkedRow, type Store } from '../store/index.ts';
 import type {
   Conn,
   ConnectionRegistry,
@@ -267,10 +267,16 @@ export class RelayHub<T extends Sendable = Sendable> {
       return { kind: 'rejected', reason: 'recipient_not_allowed' };
     }
 
+    // 子流的设备维度：a2c 是帧上的收件人，c2a 是**发送方**——取连接的已认证
+    // deviceId，不看帧内容。c2a 早先全体 client 共用一条序列，各自的计数器
+    // 互相撞号，交替发送时每次切换都被拒一次（issue #3）
+    const senderDeviceId = dir === 'c2a' ? conn.deviceId : undefined;
+
     const appended = store.appendRelayFrame({
       machineId: frame.machineId,
       sessionId: frame.sessionId,
       recipientDeviceId: frame.recipientDeviceId,
+      senderDeviceId,
       seq: frame.seq,
       dir,
       nonce: frame.nonce,
@@ -298,7 +304,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     }
 
     // 超出留存上限就裁掉最旧的（保留窗口 = 断线补发能力的上限）。
-    // 按子流裁剪（含收件人）：混在一起算 keep 会让每台设备的实际留存
+    // 按子流裁剪（含设备维度）：混在一起算 keep 会让每台设备的实际留存
     // 窗口缩到 1/N，断线补发能力随配对设备数悄悄变差
     if (frame.seq % 64 === 0) {
       store.trimStream(
@@ -306,7 +312,7 @@ export class RelayHub<T extends Sendable = Sendable> {
         frame.sessionId,
         dir,
         this.deps.config.relayMaxPerStream,
-        frame.recipientDeviceId,
+        frame.recipientDeviceId ?? senderDeviceId,
       );
     }
 
@@ -392,11 +398,13 @@ export class RelayHub<T extends Sendable = Sendable> {
       return { kind: 'ignored', reason: 'agent_offline_machine_frame' };
     }
 
+    // 坐标含发送方：c2a 按发送方分子流后，两台 client 的排队帧可以同 seq
     const result = this.parked.park(
       frame.machineId,
       frame.sessionId,
       frame.seq,
       now,
+      conn.deviceId,
     );
     if (!result.row) {
       this.log(
@@ -443,7 +451,14 @@ export class RelayHub<T extends Sendable = Sendable> {
    *
    * 过滤用的是 `conn.deviceId`（token 换回的身份），**不是**帧里的任何
    * 自报字段：sync.request 上没有收件人字段，也刻意不加——加了就等于让
-   * client 自己声明「我要谁的帧」。
+   * client 自己声明「我要谁的帧」。client 带上 `senderDeviceId` 直接拒。
+   *
+   * ## c2a 补发按发送方子流走
+   *
+   * c2a 每台 client 各是一条 seq 子流（issue #3）。agent 带 `senderDeviceId`
+   * 时只补那条子流；省略（旧 agent，sinceSeq 是全部发送方游标的最小值）时
+   * 补全部子流——**逐子流**各自分页，因为不同子流的 seq 可以撞值，跨子流按
+   * seq 分页会在批次边界上跳过同 seq 的另一条子流的帧。
    */
   private handleSync(
     conn: Conn<T>,
@@ -453,25 +468,102 @@ export class RelayHub<T extends Sendable = Sendable> {
     if (conn.role === 'agent' && frame.machineId !== conn.machineId) {
       return { kind: 'rejected', reason: 'machine_id_mismatch' };
     }
-    // c2a 没有收件人维度，传 undefined 表示不按收件人过滤
-    const recipientFilter = dir === 'a2c' ? conn.deviceId : undefined;
+    if (conn.role === 'client' && frame.senderDeviceId !== undefined) {
+      // 只有 agent 补 c2a 时才有发送方维度；client 补的是发给自己的 a2c
+      return { kind: 'rejected', reason: 'sender_not_allowed' };
+    }
+    const peers: (string | undefined)[] =
+      dir === 'a2c'
+        ? [conn.deviceId]
+        : frame.senderDeviceId !== undefined
+          ? // 按发送方分子流之前的共享子流（''）也补一遍：升级那一刻旧 relay 落了
+            // 库、还没送到 agent 的帧只在那里。它的 seq 与该发送方游标同一量纲
+            // （升级后新子流从共享高水位之后起步），多出来的由 agent 按发送方游标
+            // 丢弃。sinceSeq=0（agent 从没见过这个发送方）时不补：那会把整条
+            // 共享子流的留存重放一遍，而其中真正没送到的帧会被已知发送方的请求补到
+            frame.sinceSeq > 0
+            ? [frame.senderDeviceId, undefined]
+            : [frame.senderDeviceId]
+          : this.deps.store.streamPeers(frame.machineId, frame.sessionId, 'c2a');
 
-    // 一直取到取空为止：framesSince 单次有 limit，积压超过 limit 时
-    // 只发一批会留下缺口，而 client 并没有「收到不足就再问一次」的义务
-    // ——那是个没写进协议的约定，不能让正确性依赖它。
+    let sent = 0;
+    // sync.done 的 upTo：实际发出的最大 seq（多子流时取各子流里的最大值）
+    let upTo = frame.sinceSeq;
+    let connectionLost = false;
+    for (const peer of peers) {
+      if (connectionLost) break;
+      const result = this.resendStream(conn, frame, dir, peer);
+      sent += result.sent;
+      upTo = Math.max(upTo, result.cursor);
+      connectionLost = result.connectionLost;
+    }
+
+    this.deps.store.setCursor(
+      conn.deviceId,
+      frame.machineId,
+      frame.sessionId,
+      frame.sinceSeq,
+      this.now(),
+    );
+
+    // 补发结束标记：必须在补发帧**之后**、任何后续帧之前发出。
+    //
+    // 连接是同一条，补发进行期间 agent 新产生的 live 帧也在往这里发，且
+    // live 帧的 seq 必然更大。请求方据此在补发期间暂存 live 帧、收到本帧
+    // 后再按 seq 归并——没有这个标记就只能靠超时猜，猜早了丢历史帧。
+    //
+    // `upTo` 就是本次实际发出的最大 seq；一帧都没补发时它仍是入参
+    // sinceSeq，语义恰好是「你已经是最新的了」，两种情况同一条路径。
+    this.send(
+      conn,
+      encodeTransportFrame({
+        type: 'sync.done',
+        machineId: frame.machineId,
+        ...(frame.sessionId !== undefined ? { sessionId: frame.sessionId } : {}),
+        upTo,
+      }),
+    );
+
+    // 补发完顺带把该机器当前的排队数与在线状态同步给 client
+    if (conn.role === 'client') {
+      this.sendMachineStatus(conn, frame.machineId);
+      this.send(
+        conn,
+        encodeTransportFrame({
+          type: 'parked.count',
+          machineId: frame.machineId,
+          parkedCount: this.parked.pendingCount(frame.machineId, this.now()),
+        }),
+      );
+    }
+    return { kind: 'resent', count: sent };
+  }
+
+  /**
+   * 补发一条子流里 sinceSeq 之后的帧。一直取到取空为止：framesSince 单次有
+   * limit，积压超过 limit 时只发一批会留下缺口，而请求方并没有「收到不足就
+   * 再问一次」的义务——那是个没写进协议的约定，不能让正确性依赖它。
+   */
+  private resendStream(
+    conn: Conn<T>,
+    frame: Extract<TransportFrame, { type: 'sync.request' }>,
+    dir: FrameDir,
+    peer: string | undefined,
+  ): { sent: number; cursor: number; connectionLost: boolean } {
     let sent = 0;
     let cursor = frame.sinceSeq;
-    let drained = false;
-    while (!drained) {
+    for (;;) {
       const batch = this.deps.store.framesSince(
         frame.machineId,
         frame.sessionId,
         dir,
         cursor,
         undefined,
-        recipientFilter,
+        // undefined = 历史的 '' 子流（按发送方分子流之前落下的 c2a 行）；
+        // framesSince 的 undefined 表示「不过滤」，这里要的是精确的那一条
+        peer ?? NO_RECIPIENT,
       );
-      if (batch.length === 0) break;
+      if (batch.length === 0) return { sent, cursor, connectionLost: false };
 
       for (const stored of batch) {
         const ok = this.send(
@@ -494,55 +586,12 @@ export class RelayHub<T extends Sendable = Sendable> {
               : {}),
           }),
         );
-        if (!ok) {
-          // 连接断了，后面的发出去也是白发
-          drained = true;
-          break;
-        }
+        // 连接断了，后面的发出去也是白发
+        if (!ok) return { sent, cursor, connectionLost: true };
         sent++;
         cursor = stored.seq;
       }
     }
-
-    this.deps.store.setCursor(
-      conn.deviceId,
-      frame.machineId,
-      frame.sessionId,
-      frame.sinceSeq,
-      this.now(),
-    );
-
-    // 补发结束标记：必须在补发帧**之后**、任何后续帧之前发出。
-    //
-    // 连接是同一条，补发进行期间 agent 新产生的 live 帧也在往这里发，且
-    // live 帧的 seq 必然更大。请求方据此在补发期间暂存 live 帧、收到本帧
-    // 后再按 seq 归并——没有这个标记就只能靠超时猜，猜早了丢历史帧。
-    //
-    // `cursor` 就是本次实际发出的最大 seq；一帧都没补发时它仍是入参
-    // sinceSeq，语义恰好是「你已经是最新的了」，两种情况同一条路径。
-    this.send(
-      conn,
-      encodeTransportFrame({
-        type: 'sync.done',
-        machineId: frame.machineId,
-        ...(frame.sessionId !== undefined ? { sessionId: frame.sessionId } : {}),
-        upTo: cursor,
-      }),
-    );
-
-    // 补发完顺带把该机器当前的排队数与在线状态同步给 client
-    if (conn.role === 'client') {
-      this.sendMachineStatus(conn, frame.machineId);
-      this.send(
-        conn,
-        encodeTransportFrame({
-          type: 'parked.count',
-          machineId: frame.machineId,
-          parkedCount: this.parked.pendingCount(frame.machineId, this.now()),
-        }),
-      );
-    }
-    return { kind: 'resent', count: sent };
   }
 
   // -------------------------------------------------------------------------
@@ -557,12 +606,18 @@ export class RelayHub<T extends Sendable = Sendable> {
       return { kind: 'rejected', reason: 'recall_from_non_client' };
     }
     const now = this.now();
-    // 幂等：不存在/已投递/已过期/已撤回一律静默无操作（transport.ts 要求）
+    // 幂等：不存在/已投递/已过期/已撤回一律静默无操作（transport.ts 要求）。
+    // 发送方取连接身份：一台 client 只能撤回自己排的帧（别人的可能同 seq）。
+    // 本设备没有这个 seq 的排队行时，回退到按发送方分子流之前的历史行
+    // （sender 为空）：升级后新子流从共享高水位之后起步（store.appendRelayFrame），
+    // 新旧 seq 不重叠，手里攥着这个 seq 回执的只可能是当初排它的那台设备
+    const own = this.parked.get(frame.machineId, frame.sessionId, frame.seq, conn.deviceId);
     const effective = this.parked.recall(
       frame.machineId,
       frame.sessionId,
       frame.seq,
       now,
+      own === null ? NO_SENDER : conn.deviceId,
     );
     if (effective) this.broadcastParkedCount(frame.machineId, now);
     return { kind: 'recalled', effective };
@@ -855,13 +910,14 @@ export class RelayHub<T extends Sendable = Sendable> {
         row.sessionId,
         'c2a',
         row.seq,
+        row.senderId,
       );
       if (!stored) {
         // 密文已被 relay TTL 清掉：这条投不出去了，判过期而不是 delivered
         // ——绝不能对 client 谎报已送达；也不能留在 pending 里永远重试
-        if (this.parked.expire(row.machineId, row.sessionId, row.seq, now)) {
+        if (this.parked.expire(row.machineId, row.sessionId, row.seq, now, row.senderId)) {
           // 明确告诉 client 这条没了，别让它的 input.parked 回执永远挂着
-          this.broadcastParkExpired(row.machineId, row.sessionId, row.seq);
+          this.notifyParkExpired(row);
         }
         continue;
       }
@@ -883,7 +939,7 @@ export class RelayHub<T extends Sendable = Sendable> {
       // 就在于「等得起」，这里不该为了跑完循环而把它们标成已投递。
       if (!ok) break;
       // 终态防覆盖：只有仍是 pending 才会真的转 delivered
-      if (this.parked.markDelivered(row.machineId, row.sessionId, row.seq, now))
+      if (this.parked.markDelivered(row.machineId, row.sessionId, row.seq, now, row.senderId))
         delivered++;
     }
     if (delivered > 0) this.broadcastParkedCount(machineId, now);
@@ -984,7 +1040,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     const expired = this.parked.sweepExpired(now);
     // 逐条告知 client：它手里的 input.parked 回执必须有个了结
     for (const row of expired) {
-      this.broadcastParkExpired(row.machineId, row.sessionId, row.seq);
+      this.notifyParkExpired(row);
     }
     for (const machineId of new Set(expired.map((r) => r.machineId))) {
       this.broadcastParkedCount(machineId, now);
@@ -1041,19 +1097,22 @@ export class RelayHub<T extends Sendable = Sendable> {
     );
   }
 
-  /** 向全部在线 client 广播「这条排队帧再也送不出去了」 */
-  private broadcastParkExpired(
-    machineId: string,
-    sessionId: string,
-    seq: number,
-  ): void {
+  /**
+   * 告知「这条排队帧再也送不出去了」：只发给它的发送设备。
+   *
+   * c2a 按发送方分子流后，别的 client 可能有一条同 seq 的排队消息，广播会让
+   * 它误标失败。发送方未知（schema.ts v5 之前排的队，senderId = ''）时退回
+   * 旧行为：广播给全部在线 client。
+   */
+  private notifyParkExpired(row: ParkedRow): void {
     const payload = encodeTransportFrame({
       type: 'park.expired',
-      machineId,
-      sessionId,
-      seq,
+      machineId: row.machineId,
+      sessionId: row.sessionId,
+      seq: row.seq,
     });
     for (const client of this.deps.registry.allClients()) {
+      if (row.senderId !== NO_SENDER && client.deviceId !== row.senderId) continue;
       this.send(client, payload);
     }
   }

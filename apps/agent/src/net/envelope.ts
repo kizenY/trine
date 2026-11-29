@@ -235,43 +235,26 @@ export class SeqCursors {
   }
 
   /**
-   * 出现过的全部流标识（去重；机器级用 `undefined` 表示）。
+   * 全部游标，拆成 (发送方, 流, 已见最大 seq)；机器级流的 sessionId 为 `undefined`。
    *
-   * 重连补发要**逐流**各发一条 sync.request（每条流的 sinceSeq 各自独立），
-   * 这里给出「有哪些流」；每条的 sinceSeq 再用 minLastSeen 取。
+   * 重连补发按 (流 × 发送方) 各发一条 sync.request：c2a 在服务端按发送方分
+   * 子流（issue #3），每台 client 的 seq 是各自独立的序列，sinceSeq 只对自己
+   * 那条子流有意义。早先全体 client 共用一条序列时取的是全部发送方的最小值，
+   * 分子流后那样会把进度快的发送方整个留存窗口重放一遍。
    */
-  sessionIds(): Array<string | undefined> {
-    const out = new Set<string>();
-    for (const key of this.#seen.keys()) {
+  entries(): Array<{ senderDeviceId: string; sessionId: string | undefined; seq: number }> {
+    const out: Array<{ senderDeviceId: string; sessionId: string | undefined; seq: number }> = [];
+    for (const [key, seq] of this.#seen) {
+      // 按分隔符切开（deviceId 里不会有 NUL）；sessionId 段为空串即机器级
       const sep = key.indexOf(CURSOR_SEP);
       if (sep < 0) continue;
-      out.add(key.slice(sep + CURSOR_SEP.length));
+      const sessionId = key.slice(sep + CURSOR_SEP.length);
+      out.push({
+        senderDeviceId: key.slice(0, sep),
+        sessionId: sessionId === '' ? undefined : sessionId,
+        seq,
+      });
     }
-    return [...out].map((s) => (s === '' ? undefined : s));
-  }
-
-  /**
-   * 某条 sessionId 流上、跨全部发送方的最小已见 seq。
-   *
-   * c2a 在服务端是**单一共享流**（`(machineId, sessionId, c2a, seq)`，
-   * 没有发送方维度），补发也不按发送方过滤。所以断线重连要补 c2a 时，
-   * 只需按这条流发**一条** sync.request，sinceSeq 取全部发送方游标的最小值
-   * ——比任一发送方已收的都不多，谁漏的帧都补得回来，整条流只重放一次。
-   * 若按发送方各发一条（N 条），每条都重放整条流，N² 级无谓流量（靠
-   * seq<=last 丢弃不出错，但纯属浪费）。
-   *
-   * 没有任何匹配记录时返回 0（= 从头补发的哨兵）。
-   */
-  minLastSeen(sessionId: string | undefined): number {
-    const target = sessionId ?? '';
-    let min: number | undefined;
-    for (const [key, seq] of this.#seen) {
-      // 按分隔符切出 sessionId 段精确比对，而不是 endsWith——deviceId 里
-      // 若恰好含目标 sessionId 的尾串，endsWith 会误命中
-      const sep = key.indexOf(CURSOR_SEP);
-      if (sep < 0 || key.slice(sep + CURSOR_SEP.length) !== target) continue;
-      if (min === undefined || seq < min) min = seq;
-    }
-    return min ?? 0;
+    return out;
   }
 }

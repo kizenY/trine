@@ -42,6 +42,10 @@ export interface AgentConfig {
   codexEnabled?: boolean;
   /** codex 可执行文件（env `TRINE_CODEX_BIN`）；默认 PATH 上的 codex */
   codexBin?: string | undefined;
+  /** 启用 Gemini 引擎（Antigravity CLI）：同 codexEnabled（`TRINE_ENGINES` 不含 gemini 时关闭），还要找得到 agy */
+  geminiEnabled?: boolean;
+  /** agy 可执行文件（env `TRINE_GEMINI_BIN`）；默认 PATH 上的 agy */
+  geminiBin?: string | undefined;
 }
 
 /**
@@ -140,7 +144,8 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
 
 env：TRINE_DEFAULT_MODEL  TRINE_MAX_SESSIONS  TRINE_IDLE_TIMEOUT_MS
      TRINE_FILES=off（关闭文件查看）  TRINE_FILES_ALLOW=DIR[:DIR...]（会话目录之外允许查看的目录；也可在浏览器里信任，存 files.json）
-     TRINE_ENGINES=claude（不启用 Codex；默认 claude,codex）  TRINE_CODEX_BIN=PATH`;
+     TRINE_ENGINES=claude,codex（只启用列出的引擎；默认 claude,codex,gemini）
+     TRINE_CODEX_BIN=PATH  TRINE_GEMINI_BIN=PATH（Gemini 引擎用的 agy，默认 PATH 上的 agy）`;
 
 export interface SubcommandInvocation {
   command: Subcommand;
@@ -313,7 +318,7 @@ function parseEngines(raw: string | undefined): string[] {
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter((s) => s !== '');
-  return list.length === 0 ? ['claude', 'codex'] : list;
+  return list.length === 0 ? ['claude', 'codex', 'gemini'] : list;
 }
 
 export function loadAgentConfig(
@@ -350,6 +355,8 @@ export function loadAgentConfig(
     filesAllow: parseFilesAllow(env['TRINE_FILES_ALLOW']),
     codexEnabled: parseEngines(env['TRINE_ENGINES']).includes('codex'),
     codexBin: nonEmpty(env['TRINE_CODEX_BIN']),
+    geminiEnabled: parseEngines(env['TRINE_ENGINES']).includes('gemini'),
+    geminiBin: nonEmpty(env['TRINE_GEMINI_BIN']),
   };
 }
 

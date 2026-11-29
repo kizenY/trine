@@ -300,24 +300,46 @@ export class AgentNode {
     // 补不回会话级的帧。早先这里只发机器级那一条，等于会话级 c2a（input.send
     // 全在这）在传输中丢了就永久丢——那才是 client 最常发的东西。
     //
-    // 每条流内部，c2a 是**单一共享流**（没有发送方维度），补发也不按发送方
-    // 过滤——所以每条流只发**一条**，sinceSeq 取该流全部发送方游标的最小值
-    // （minLastSeen）。若按每个发送方各发一条，服务端每条都会把整条流重放一遍。
+    // 每条流内部，c2a 又按**发送方**分子流（每台 client 各一条 seq 序列，
+    // issue #3）——所以按 (流 × 发送方) 各发一条，带 senderDeviceId 与该发送方
+    // 自己的游标。旧服务端不认识 senderDeviceId（schema 会剥掉），退化成每条
+    // 都补整条共享流：多收的帧被下面的 seq 游标丢掉，正确但浪费，所以部署时
+    // **先升服务端**。
     //
-    // 只在**确有过往来**（min > 0）时发：sinceSeq=0 会把整个留存窗口重放一遍。
-    // 「有哪些流、各到哪」来自游标；游标由接线层在启动时从磁盘 restore
-    // （见 `cursors` getter），进程内重连则天然正确。
-    for (const sessionId of this.#cursors.sessionIds()) {
-      const sinceSeq = this.#cursors.minLastSeen(sessionId);
-      if (sinceSeq <= 0) continue;
-      this.sendFrame({
-        type: 'sync.request',
-        machineId: this.identity.machineId,
-        ...(sessionId !== undefined ? { sessionId } : {}),
-        sinceSeq,
-      });
+    // 「有哪些流」来自游标：只补确有过往来的流（从没往来过的流 sinceSeq=0 会把
+    // 整个留存窗口重放一遍）。游标由接线层在启动时从磁盘 restore（见 `cursors`
+    // getter），进程内重连则天然正确。
+    //
+    // 这些流上，已配对但**还没收到过它一帧**的设备也要问，sinceSeq=0：它的子流
+    // 里的帧本来就全都没送到过（典型：它在 agent 断线期间头一次发机器级帧——
+    // 机器级不排队）。早先共享一条序列时取全部发送方游标的最小值，新设备的帧
+    // seq 落在共享高水位之后，自然被补到；分子流后得显式问。
+    const entries = this.#cursors.entries();
+    const streams = new Map<string, Set<string>>();
+    for (const { senderDeviceId, sessionId, seq } of entries) {
+      if (seq <= 0) continue;
+      const key = sessionId ?? '';
+      let seen = streams.get(key);
+      if (seen === undefined) streams.set(key, (seen = new Set()));
+      seen.add(senderDeviceId);
+      this.#sendSync(sessionId, senderDeviceId, seq);
+    }
+    for (const [key, seen] of streams) {
+      for (const { deviceId } of this.recipients.list()) {
+        if (!seen.has(deviceId)) this.#sendSync(key === '' ? undefined : key, deviceId, 0);
+      }
     }
     this.options.onOpen?.();
+  }
+
+  #sendSync(sessionId: string | undefined, senderDeviceId: string, sinceSeq: number): void {
+    this.sendFrame({
+      type: 'sync.request',
+      machineId: this.identity.machineId,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      sinceSeq,
+      senderDeviceId,
+    });
   }
 
   #onFrame(frame: TransportFrame): void {

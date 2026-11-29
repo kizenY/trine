@@ -599,7 +599,7 @@ describe('全链路：中转 → 补发 → 排队 → 撤回', () => {
     client.send(recall);
     client.send(recall);
     await settle();
-    expect(server.hub.parked.get('mbp', 's1', 1)!.state).toBe('delivered');
+    expect(server.hub.parked.get('mbp', 's1', 1, 'phone')!.state).toBe('delivered');
 
     agent.close();
     client.close();

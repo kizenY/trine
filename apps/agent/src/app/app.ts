@@ -20,7 +20,7 @@
  */
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { CLAUDE_ENGINE_ID, FS_READ_DEFAULT_MAX_BYTES, type AgentToClientEvent, type EngineSummary, type MachineInfo, type TransportFrame } from '@trine/core';
+import { CLAUDE_ENGINE_ID, FS_READ_DEFAULT_MAX_BYTES, type AgentToClientEvent, type EngineSummary, type MachineInfo, type SessionMeta, type TransportFrame } from '@trine/core';
 import type {
   deleteSession,
   getSessionInfo,
@@ -37,7 +37,7 @@ import { FileService } from '../files/service.ts';
 import { TrustStore } from '../files/trust-store.ts';
 import { BookmarkStore } from '../files/bookmark-store.ts';
 import { EventEmitter } from '../bridge/emitter.ts';
-import { SessionManager, type CreateSessionArgs } from '../bridge/manager.ts';
+import { SessionManager, type CreateSessionArgs, type ExternalSessions } from '../bridge/manager.ts';
 import { loadPriceTable } from '../bridge/pricing.ts';
 import type { EngineSession } from '../engine/types.ts';
 import { createHeadlessProbe, type HeadlessProbe } from '../bridge/session-origin.ts';
@@ -90,6 +90,12 @@ import { RESERVED_EXT_ID } from '../ext/registry.ts';
 import { Outbox, pushHintFor } from './outbox.ts';
 import { CapabilitiesCache, Router, type EngineRestartOutcome } from './router.ts';
 import { restartCodexDaemon, type CodexDaemonRestart } from '../engine/codex/daemon.ts';
+import { spawnGeminiAcp, type SpawnAcp } from '../engine/gemini/acp.ts';
+import { GEMINI_ENGINE_ID, GeminiEngine, type GeminiProcessName } from '../engine/gemini/engine.ts';
+import { GEMINI_DEFAULT_BIN, GEMINI_DEFAULT_MODEL } from '../engine/gemini/ids.ts';
+import { isGeminiMode } from '../engine/gemini/modes.ts';
+import { probeAgyQuota } from '../engine/gemini/quota.ts';
+import { GeminiLatestChecker, geminiVersionNumber } from '../engine/gemini/update.ts';
 import { FLAGS_SWEEP_INTERVAL_MS, SessionFlagsStore } from './session-flags.ts';
 import { AgentState } from './state.ts';
 
@@ -104,6 +110,11 @@ function headlessProbeOption(deps: AgentAppDeps): { headlessProbe?: HeadlessProb
 export interface AgentAppDeps {
   /** 注入 Codex 的 app-server（测试）；给了就启用 Codex 引擎，不看配置 */
   spawnCodexAppServer?: SpawnAppServer;
+  /**
+   * 注入 Gemini（agy acp）的进程（测试）；给了就启用 Gemini 引擎，不看配置。
+   * 一个函数 = 三个进程（main / full / reader）共用；也可按进程分别给
+   */
+  spawnGeminiAcp?: SpawnAcp | Partial<Record<GeminiProcessName, SpawnAcp>>;
   /** 注入假会话工厂（测试） */
   createSession?: (args: CreateSessionArgs) => EngineSession;
   listSessionsFn?: typeof listSessions;
@@ -137,6 +148,10 @@ export interface AgentAppDeps {
   claudeUpdateTimeoutMs?: number;
   /** 查 claude 最新版本的 fetch 与 claude 配置目录（测试）；默认真网络、claudeConfigDir() */
   claudeLatest?: { fetchImpl?: typeof fetch; configDir?: string };
+  /** 查 Gemini（agy）最新版本的 fetch 与平台名（测试）；默认真网络与当前平台 */
+  geminiLatest?: { fetchImpl?: typeof fetch; manifestPlatform?: string };
+  /** 探测 Gemini 账号配额（测试注入）；默认用 agy statusLine 探测 */
+  probeGeminiQuota?: (signal: AbortSignal) => Promise<NonNullable<EngineSummary['rateLimits']>['windows'] | undefined>;
   /** 扩展进程执行（测试注入假 runner）；默认真起子进程 */
   extRunner?: Pick<ExtensionRunner, 'run'>;
   /** 首次生成身份时指定 machineId（测试） */
@@ -183,8 +198,11 @@ export class AgentApp {
   #files: FileService | undefined;
   #planUsage!: PlanUsageTracker;
   #codex: CodexEngine | undefined;
+  #gemini: GeminiEngine | undefined;
   /** 能找到 codex 可执行文件时才有：测试注入的 app-server 不能更新 */
   #codexUpdate: { updater: ClaudeUpdater; latest: CodexLatestChecker } | undefined;
+  /** 能找到 agy 可执行文件时才有：测试注入的 ACP 不能更新 */
+  #geminiUpdate: { updater: ClaudeUpdater; latest: GeminiLatestChecker } | undefined;
   /** 重启 Codex 时顺带重启机器上的常驻 daemon；测试注入的 app-server 没有可执行文件，不碰 daemon */
   #codexDaemon: (() => Promise<CodexDaemonRestart>) | undefined;
   #machineStats!: MachineStatsWatcher;
@@ -295,21 +313,51 @@ export class AgentApp {
           });
     // {home}/pricing.json（可选）：第三方模型的单价，缺席则沿用 SDK 成本
     const priceTable = loadPriceTable(join(resolve(config.home), 'pricing.json'), log);
+    const geminiBin = config.geminiEnabled === true ? (Bun.which(config.geminiBin ?? GEMINI_DEFAULT_BIN) ?? undefined) : undefined;
+    const injected = deps.spawnGeminiAcp;
+    const geminiSpawn: Partial<Record<GeminiProcessName, SpawnAcp>> | undefined =
+      typeof injected === 'function'
+        ? { main: injected, full: injected, reader: injected }
+        : (injected ??
+          (geminiBin === undefined
+            ? undefined
+            : {
+                main: spawnGeminiAcp(geminiBin),
+                // ACP 没有「完全访问」档：只能整个进程跳过审批（见 engine/gemini/modes.ts）
+                full: spawnGeminiAcp(geminiBin, ['--dangerously-skip-permissions']),
+                reader: spawnGeminiAcp(geminiBin),
+              }));
+    const gemini =
+      geminiSpawn === undefined
+        ? undefined
+        : new GeminiEngine({
+            spawn: geminiSpawn,
+            clientVersion: AGENT_VERSION,
+            ...(geminiBin === undefined || injected !== undefined
+              ? {}
+              : {
+                  version: async () => {
+                    const raw = await detectClaudeVersion(geminiBin, { timeoutMs: 10_000 });
+                    return /^\d+\.\d+/.test(raw) ? raw : undefined;
+                  },
+                }),
+            ...(deps.probeGeminiQuota !== undefined
+              ? { probeQuota: deps.probeGeminiQuota }
+              : geminiBin !== undefined && injected === undefined
+                ? { probeQuota: (signal) => probeAgyQuota(geminiBin, { signal, now }) }
+                : {}),
+            now,
+            log,
+            onChange: () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() }),
+          });
+    const externalEngines = [
+      ...(codex === undefined ? [] : [{ id: CODEX_ENGINE_ID, engine: codex }]),
+      ...(gemini === undefined ? [] : [{ id: GEMINI_ENGINE_ID, engine: gemini }]),
+    ];
     const manager = new SessionManager({
       emitter,
       now,
-      ...(codex === undefined
-        ? {}
-        : {
-            externalSessions: {
-              list: () => codex.listSessionsBounded(),
-              metaOf: (sessionId: string) => codex.metaOf(sessionId),
-              rename: (sessionId: string, title: string) => codex.rename(sessionId, title),
-              delete: (sessionId: string) => codex.delete(sessionId),
-              createSession: (args: CreateSessionArgs) => (args.engine === CODEX_ENGINE_ID ? codex.createSession(args) : undefined),
-              onTitle: (listener) => codex.onTitle(listener),
-            },
-          }),
+      ...(externalEngines.length === 0 ? {} : { externalSessions: combineExternalSessions(externalEngines, log) }),
       uploadsDir: (sessionId) => attachments.sessionDir(sessionId),
       // 会话里跑的 `trine-agent restart` 据此找到本 agent、认出发起的会话
       // home 转成绝对路径：子进程的 cwd 是会话目录，相对路径会指到别处
@@ -428,15 +476,31 @@ export class AgentApp {
       renameMachine: (name) => app.#rename(name, paths.identity),
       updateClaude: () => app.#updateClaude(),
       checkClaude: () => app.#claudeLatest.check(),
-      updateEngine: async (engine) => (engine === CODEX_ENGINE_ID ? app.#codexUpdate?.updater.run() : undefined),
-      checkEngine: async (engine) => (engine === CODEX_ENGINE_ID ? app.#codexUpdate?.latest.check() : undefined),
-      restartEngine: async (engine) => (engine === CODEX_ENGINE_ID ? app.#restartCodex() : undefined),
+      updateEngine: async (engine) =>
+        engine === CODEX_ENGINE_ID
+          ? app.#codexUpdate?.updater.run()
+          : engine === GEMINI_ENGINE_ID
+            ? app.#geminiUpdate?.updater.run()
+            : undefined,
+      checkEngine: async (engine) =>
+        engine === CODEX_ENGINE_ID
+          ? app.#codexUpdate?.latest.check()
+          : engine === GEMINI_ENGINE_ID
+            ? app.#geminiUpdate?.latest.check()
+            : undefined,
+      restartEngine: async (engine) =>
+        engine === CODEX_ENGINE_ID ? app.#restartCodex() : engine === GEMINI_ENGINE_ID ? app.#restartGemini() : undefined,
       setAutoUpdate: (engine, enabled) => autoUpdate.set(engine, enabled),
       refreshUsage: () => {
         void app.#codex?.refresh();
+        void app.#gemini?.refreshQuota({ force: true });
         return app.#planUsage.refresh();
       },
       codexEngine: codex,
+      engines:
+        gemini === undefined
+          ? []
+          : [{ id: GEMINI_ENGINE_ID, label: 'Gemini', defaultModel: GEMINI_DEFAULT_MODEL, isMode: isGeminiMode, engine: gemini }],
       restartAgent: async (action) => (action === 'cancel' ? app.cancelRestart() : app.restartAgent({ mode: action === 'now' ? 'now' : 'when_idle' })),
       machineStats,
       now,
@@ -480,6 +544,8 @@ export class AgentApp {
     app.#autoUpdate = autoUpdate;
     autoUpdate.onChange = () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() });
     app.#codex = codex;
+    app.#gemini = gemini;
+    void gemini?.refresh();
     void codex?.refresh();
     app.#files = files;
     app.#machineStats = machineStats;
@@ -578,6 +644,43 @@ export class AgentApp {
       });
       app.#codexDaemon = () => restartCodexDaemon(codexPath, spawn === undefined ? {} : { spawn });
     }
+    if (gemini !== undefined && geminiBin !== undefined && injected === undefined) {
+      const spawn = deps.spawnFn;
+      const emitInfo = () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() });
+      const detectGeminiInstall = () => detectPackageInstall(geminiBin, packageTools);
+      app.#geminiUpdate = {
+        updater: new ClaudeUpdater({
+          executable: geminiBin,
+          label: 'agy',
+          plan: async () => {
+            const install = await detectGeminiInstall();
+            return install === undefined ? undefined : updatePlan(install);
+          },
+          currentVersion: () => gemini.summary().version ?? 'unknown',
+          detectVersion: async () =>
+            geminiVersionNumber(await detectClaudeVersion(geminiBin, spawn === undefined ? {} : { spawn })),
+          onVersion: (version) => gemini.noteUpdated(version),
+          ...(spawn === undefined ? {} : { spawn }),
+          log,
+        }),
+        latest: new GeminiLatestChecker({
+          onChange: emitInfo,
+          onChecked: (version) => void autoUpdate.onChecked(GEMINI_ENGINE_ID, version),
+          ...(deps.geminiLatest?.fetchImpl === undefined ? {} : { fetchImpl: deps.geminiLatest.fetchImpl }),
+          ...(deps.geminiLatest?.manifestPlatform === undefined ? {} : { manifestPlatform: deps.geminiLatest.manifestPlatform }),
+          now,
+          log,
+          detectInstall: detectGeminiInstall,
+        }),
+      };
+      void app.#geminiUpdate.latest.loadInstall();
+      const geminiUpdate = app.#geminiUpdate;
+      autoUpdate.register(GEMINI_ENGINE_ID, {
+        currentVersion: () => gemini.summary().version,
+        update: () => geminiUpdate.updater.run(),
+        check: () => geminiUpdate.latest.check(),
+      });
+    }
 
     // ---- 自重启（见 restart.ts）----
     const restartDeps = deps.restart ?? {};
@@ -645,7 +748,8 @@ export class AgentApp {
       const exists = async (sid: string): Promise<boolean> => {
         if ((await this.manager.sessionInfo(sid)) !== undefined) return true;
         // Codex 的会话不在 Claude 的存储里。app-server 不可用时当作存在：标记晚点清不要紧，误清就丢了
-        return this.#codex === undefined ? false : this.#codex.owns(sid).catch(() => true);
+        if (this.#codex !== undefined && (await this.#codex.owns(sid).catch(() => true))) return true;
+        return this.#gemini === undefined ? false : this.#gemini.owns(sid).catch(() => true);
       };
       const archived = await this.flags.gcArchived(now, exists);
       const pinned = await this.flags.gcPinned(now, exists);
@@ -685,9 +789,12 @@ export class AgentApp {
     this.#autoUpdate.dispose();
     this.#codexUpdate?.updater.dispose();
     this.#codexUpdate?.latest.dispose();
+    this.#geminiUpdate?.updater.dispose();
+    this.#geminiUpdate?.latest.dispose();
     this.#commandsProbe.dispose();
     this.#planUsage.dispose();
     this.#codex?.dispose();
+    this.#gemini?.dispose();
     this.#machineStats.dispose();
     this.#extensions.dispose();
     this.#restart.dispose();
@@ -761,8 +868,24 @@ export class AgentApp {
       engines: [
         withAutoUpdate(claudeEngineSummary(this.claudeVersion), this.#autoUpdate?.state(CLAUDE_ENGINE_ID)),
         ...(this.#codex === undefined ? [] : [this.#codexSummary(this.#codex)]),
+        ...(this.#gemini === undefined ? [] : [this.#geminiSummary(this.#gemini)]),
       ],
     });
+  }
+
+  #geminiSummary(gemini: GeminiEngine): EngineSummary {
+    const summary = gemini.summary();
+    if (this.#geminiUpdate === undefined) return summary;
+    const { install, ...latest } = this.#geminiUpdate.latest.current;
+    return withAutoUpdate(
+      {
+        ...summary,
+        capabilities: { ...summary.capabilities, update: true },
+        latest,
+        ...(install === undefined ? {} : { install }),
+      },
+      this.#autoUpdate?.state(GEMINI_ENGINE_ID),
+    );
   }
 
   #codexSummary(codex: CodexEngine): EngineSummary {
@@ -800,6 +923,18 @@ export class AgentApp {
       daemon: daemon.status,
       ...(daemon.status === 'failed' ? { daemonMessage: daemon.message } : {}),
     };
+  }
+
+  /** 机器页「重启 Gemini」：有 Gemini 会话在回复或排队就拒绝；否则换掉 agy 进程（重新登录、改配置后） */
+  async #restartGemini(): Promise<EngineRestartOutcome> {
+    const gemini = this.#gemini;
+    if (gemini === undefined) return { ok: false, error: { code: 'unavailable', message: '这台机器没有启用 Gemini' } };
+    const busy = this.manager.busyCountOf(GEMINI_ENGINE_ID);
+    if (busy > 0) {
+      return { ok: false, error: { code: 'busy', message: `${busy} 个 Gemini 会话正在回复或有排队消息，等它们结束再重启` } };
+    }
+    await gemini.restartProcess();
+    return { ok: true };
   }
 
   #filesInfo(files: FileService): NonNullable<MachineInfo['files']> {
@@ -981,6 +1116,7 @@ export class AgentApp {
   startClaudeLatestChecks(): void {
     this.#claudeLatest.startAuto();
     this.#codexUpdate?.latest.startAuto();
+    this.#geminiUpdate?.latest.startAuto();
   }
 
   #emitMachine(body: EventBody): void {
@@ -992,4 +1128,49 @@ export type { AgentToClientEvent };
 
 function withAutoUpdate(summary: EngineSummary, autoUpdate: EngineSummary['autoUpdate']): EngineSummary {
   return autoUpdate === undefined ? summary : { ...summary, autoUpdate };
+}
+
+/** 一个非 Claude 引擎的会话目录（Codex、Gemini 都满足） */
+interface ExternalEngine {
+  listSessionsBounded(): Promise<SessionMeta[]>;
+  metaOf(sessionId: string): SessionMeta | undefined;
+  owns(sessionId: string): Promise<boolean>;
+  rename(sessionId: string, title: string): Promise<void>;
+  delete(sessionId: string): Promise<void>;
+  createSession(args: CreateSessionArgs): EngineSession;
+  onTitle(listener: (sessionId: string, title: string) => void): void;
+}
+
+/**
+ * 把几个引擎的会话目录合成 manager 要的一个 ExternalSessions。改名 / 删除交给会话所属的引擎：
+ * 先看列表里记的，没记过再逐个问 owns（问不到的跳过）。
+ */
+export function combineExternalSessions(engines: readonly { id: string; engine: ExternalEngine }[], log: (line: string) => void): ExternalSessions {
+  const ownerOf = async (sessionId: string): Promise<ExternalEngine> => {
+    for (const { engine } of engines) if (engine.metaOf(sessionId) !== undefined) return engine;
+    for (const { id, engine } of engines) {
+      const owned = await engine.owns(sessionId).catch((err: unknown) => {
+        log(`[app] 查询 ${id} 会话失败：${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      });
+      if (owned) return engine;
+    }
+    throw new Error(`session not found: ${sessionId}`);
+  };
+  return {
+    list: async () => (await Promise.all(engines.map(({ engine }) => engine.listSessionsBounded()))).flat(),
+    metaOf: (sessionId) => {
+      for (const { engine } of engines) {
+        const meta = engine.metaOf(sessionId);
+        if (meta !== undefined) return meta;
+      }
+      return undefined;
+    },
+    rename: async (sessionId, title) => (await ownerOf(sessionId)).rename(sessionId, title),
+    delete: async (sessionId) => (await ownerOf(sessionId)).delete(sessionId),
+    createSession: (args) => engines.find(({ id }) => id === args.engine)?.engine.createSession(args),
+    onTitle: (listener) => {
+      for (const { engine } of engines) engine.onTitle(listener);
+    },
+  };
 }

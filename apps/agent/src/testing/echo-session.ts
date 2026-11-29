@@ -191,6 +191,10 @@ export class EchoSession implements EngineSession {
 export interface StartEchoAgentOptions {
   /** 注入假的 Codex app-server；不给 = 没有 Codex 引擎 */
   spawnCodexAppServer?: SpawnAppServer;
+  /** 注入假的 Gemini（agy acp）进程；不给 = 没有 Gemini 引擎 */
+  spawnGeminiAcp?: AgentAppDeps['spawnGeminiAcp'];
+  /** 注入假的 Gemini 配额探测 */
+  probeGeminiQuota?: AgentAppDeps['probeGeminiQuota'];
   getInvitation?: () => Promise<string>;
   /** 服务端根地址，如 `http://127.0.0.1:8787` */
   serverUrl: string;
@@ -293,6 +297,8 @@ export async function startEchoAgent(
     ...(options.spawnFn === undefined ? {} : { spawnFn: options.spawnFn }),
     log: options.log ?? (() => {}),
     ...(options.spawnCodexAppServer === undefined ? {} : { spawnCodexAppServer: options.spawnCodexAppServer }),
+    ...(options.spawnGeminiAcp === undefined ? {} : { spawnGeminiAcp: options.spawnGeminiAcp }),
+    ...(options.probeGeminiQuota === undefined ? {} : { probeGeminiQuota: options.probeGeminiQuota }),
     listSessionsFn:
       recording === undefined ? ((async () => []) as typeof listSessions) : transcripts.listSessions,
     getSessionInfoFn: transcripts.getSessionInfo,

@@ -114,7 +114,10 @@ export const RelayFrameSchema = z.object({
    * 方向约定：
    * - **a2c（agent → client）必带**——每收件人一帧；
    * - **c2a（client → agent）省略**——收件人天然是该 machineId 的 agent，
-   *   写出来是冗余，冗余字段就有被写歪的可能。
+   *   写出来是冗余，冗余字段就有被写歪的可能。c2a 的子流维度是**发送方**：
+   *   服务端按连接的已认证 deviceId 给每台 client 各开一条 seq 子流
+   *   （帧上不自报，见 sync.request 的 senderDeviceId）。多台 client 共用
+   *   一条序列会互相撞号，见 issue #3。
    *
    * ## 零知识边界（† 清单的口径）
    *
@@ -156,6 +159,20 @@ export const SyncRequestSchema = z.object({
    * `NO_SEQ_RECEIVED`（0）= 一帧都没收到，请从头补发（见 SeqSchema 注释）。
    */
   sinceSeq: SeqSchema,
+  /**
+   * 只补这台 client 发出的 c2a 子流（仅 agent 发；client 带上会被拒）。
+   *
+   * c2a 在服务端**按发送方分子流**：每台 client 各有一条 seq 序列，与 a2c
+   * 按收件人分子流对称。各子流的 seq 互不相干，所以 `sinceSeq` 只对一条
+   * 子流有意义——agent 按 (流 × 已知发送方) 各发一条，各带自己的游标。
+   *
+   * 省略 = 补该流**全部发送方**子流里 `seq > sinceSeq` 的帧（旧 agent 的形状：
+   * 取全部发送方游标的最小值，结果是超集，多出来的由 agent 的按发送方游标丢弃）。
+   *
+   * † 判据：发送方 deviceId 是服务端从连接身份得知的路由坐标，agent 也早就
+   * 知道（配对名册）；写在请求上不增加任何新知识。
+   */
+  senderDeviceId: z.string().min(1).max(128).optional(),
 });
 
 /**
@@ -216,8 +233,9 @@ export const InputParkedSchema = z.object({
  * 服务端读不了密文，只能按 seq 定位——seq 正是 `input.parked` 回执给
  * client 的那个值，所以 client 手里一定有。
  *
- * 服务端删掉匹配 (machineId, sessionId, seq) 的 parked 帧；已投递或已过期
- * 则静默无操作（幂等）。
+ * 服务端删掉匹配 (machineId, sessionId, 发送方, seq) 的 parked 帧——发送方取
+ * 请求连接的已认证 deviceId，所以只能撤回自己发的（c2a 按发送方分子流后，
+ * 不同 client 的 seq 可以相同）；已投递或已过期则静默无操作（幂等）。
  */
 export const ParkRecallSchema = z.object({
   type: z.literal('park.recall'),
@@ -244,7 +262,10 @@ export const ParkedCountSchema = z.object({
  * `seq` 与当初 `input.parked` 回执里的一致，client 据此把本地那条暂存
  * 消息标记为失败并允许重发。
  *
- * 已知缺口（记入协议待办）：本帧只广播给**当前在线**的 client。
+ * 只发给**这条帧的发送设备**：c2a 按发送方分子流后，别的 client 可能有一条
+ * 同 seq 的排队消息，广播会让它误标失败。
+ *
+ * 已知缺口（记入协议待办）：本帧只发给**当前在线**的连接。
  * client 若在过期发生时离线，重连后只能靠 `parked.count` 与自己的
  * `input.parked` 台账对账推断，服务端目前不为其补发过期告知。
  */

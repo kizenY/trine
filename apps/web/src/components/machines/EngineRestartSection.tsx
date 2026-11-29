@@ -8,7 +8,8 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button.tsx';
 import { ConfirmDialog } from '@/components/machines/ConfirmDialog.tsx';
 import {
-  ENGINE_RESTART_NOTE,
+  engineHasDaemon,
+  engineRestartNote,
   summarizeEngineRestart,
   summarizeEngineRestartError,
   type EngineRestartSummary,
@@ -30,7 +31,7 @@ export function EngineRestartSection({
   restart,
 }: {
   engineName: string;
-  /** data-testid 前缀 */
+  /** 引擎 id，兼作 data-testid 前缀（说明文字按它区分有没有常驻 daemon） */
   idPrefix: string;
   machineName: string;
   /** false = 已知离线（按钮禁用）；null = 未知，允许尝试 */
@@ -92,9 +93,11 @@ export function EngineRestartSection({
         title={`重启 ${machineName} 上的 ${engineName} 进程？`}
         description={
           <>
-            <p>{ENGINE_RESTART_NOTE}</p>
+            <p>{engineRestartNote(idPrefix, engineName)}</p>
             <p>trine 里有会话正在回复时不会重启；空闲会话发下一条消息即可继续。</p>
-            <p>daemon 上正在跑的任务（如机器终端里的 {engineName}）会被打断，终端里的 {engineName} 需要退出后重新打开。</p>
+            {engineHasDaemon(idPrefix) && (
+              <p>daemon 上正在跑的任务（如机器终端里的 {engineName}）会被打断，终端里的 {engineName} 需要退出后重新打开。</p>
+            )}
           </>
         }
         confirmLabel="重启"

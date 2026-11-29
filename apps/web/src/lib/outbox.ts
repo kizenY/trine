@@ -5,8 +5,8 @@
  *
  * ## 自愈：只覆盖 `seq_not_monotonic`
  *
- * 本地 outSeq 落后于服务端高水位（多设备并发 c2a、或落盘丢了几笔）时，
- * 服务端回 `relay.reject{seq_not_monotonic, expectedAfter}`：把计数器跳到
+ * 本地 outSeq 落后于服务端高水位（落盘丢了几笔）时——服务端的 c2a 按发送方
+ * 分子流，别的设备不会推高本设备的高水位（issue #3）——服务端回 `relay.reject{seq_not_monotonic, expectedAfter}`：把计数器跳到
  * `expectedAfter + 1`，缓冲里 seq ∈ [被拒, expectedAfter] 的帧按序重新取 seq
  * 重发。同一帧重发 ≤3 次仍被拒 → 放弃并回调（UI 报错）。
  *

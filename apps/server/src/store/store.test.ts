@@ -102,6 +102,63 @@ describe('schema 迁移', () => {
     expect(upgraded.streamHwm('mbp', 's1', 'a2c', 'phone')).toBe(8);
   });
 
+  /**
+   * v5：parked_frames 主键加 sender_id。存量排队行回填 ''，仍对得上升级前
+   * 落下的 recipient_id = '' 的 c2a 行；升级后新来的 c2a 帧按发送方各开子流，
+   * 旧的共享高水位不再挡它们（issue #3）。
+   */
+  test('v4 → v5：存量排队行保留、sender 回填空串；新 c2a 帧按发送方各开子流', () => {
+    const db = new Database(':memory:');
+    migrate(db as never, { upTo: 4 });
+    db.query(
+      `INSERT INTO relay_frames
+         (machine_id, session_id, recipient_id, seq, dir, nonce, ciphertext, push_hint, created_at)
+       VALUES ('mbp', 's1', '', 9, 'c2a', 'n', 'LEGACY', NULL, 100)`,
+    ).run();
+    db.query(
+      `INSERT INTO stream_hwm (machine_id, session_id, dir, recipient_id, max_seq, updated_at)
+       VALUES ('mbp', 's1', 'c2a', '', 9, 100)`,
+    ).run();
+    db.query(
+      `INSERT INTO parked_frames (machine_id, session_id, seq, state, parked_at, expires_at, settled_at)
+       VALUES ('mbp', 's1', 9, 'pending', 100, 99999, NULL)`,
+    ).run();
+
+    const upgraded = new Store(db);
+    const parked = new ParkedQueue(upgraded, 10_000, 10);
+    const legacy = parked.get('mbp', 's1', 9);
+    expect(legacy).toMatchObject({ senderId: '', state: 'pending', expiresAt: 99999 });
+    expect(upgraded.getFrame('mbp', 's1', 'c2a', 9, legacy!.senderId)?.ciphertext).toBe('LEGACY');
+    // 排队中的历史帧仍受留存清理的保护
+    expect(upgraded.sweepRelayFrames(1_000_000)).toBe(0);
+
+    // 升级后的新子流以旧共享流的高水位 9 为起点：回退的计数器照样被拒
+    // （否则 agent 会把它当重放静默丢掉），新 seq 也不会与升级前的排队帧撞号
+    expect(upgraded.appendRelayFrame(c2aFrame({ senderDeviceId: 'phone', seq: 1 }))).toEqual({
+      ok: false,
+      reason: 'seq_not_monotonic',
+      expectedAfter: 9,
+    });
+    expect(upgraded.appendRelayFrame(c2aFrame({ senderDeviceId: 'phone', seq: 10 })).ok).toBe(true);
+    // 跳过一次之后各走各的：tablet 也能用 10，不再撞 phone
+    expect(upgraded.appendRelayFrame(c2aFrame({ senderDeviceId: 'tablet', seq: 10, ciphertext: 't' })).ok).toBe(true);
+    expect(upgraded.streamHwm('mbp', 's1', 'c2a', 'phone')).toBe(10);
+    // 两台 client 同 seq 的排队帧各是一行
+    expect(parked.park('mbp', 's1', 10, 200, 'phone').parked).toBe(true);
+    expect(parked.park('mbp', 's1', 10, 200, 'tablet').parked).toBe(true);
+    expect(parked.pendingCount('mbp', 200)).toBe(3);
+  });
+
+  test('c2a 帧读回时设备维度落在 senderDeviceId 上；方向与维度写歪直接抛错', () => {
+    store.appendRelayFrame(c2aFrame({ senderDeviceId: 'phone', seq: 3 }));
+    const stored = store.getFrame('mbp', 's1', 'c2a', 3, 'phone');
+    expect(stored?.senderDeviceId).toBe('phone');
+    expect(stored?.recipientDeviceId).toBeUndefined();
+    expect(store.streamPeers('mbp', 's1', 'c2a')).toEqual(['phone']);
+    expect(() => store.appendRelayFrame(c2aFrame({ recipientDeviceId: 'phone' }))).toThrow();
+    expect(() => store.appendRelayFrame(frame({ senderDeviceId: 'phone' }))).toThrow();
+  });
+
   test('migrate 的 upTo 不能超过已定义的迁移数', () => {
     const db = new Database(':memory:');
     expect(() => migrate(db as never, { upTo: SCHEMA_VERSION + 1 })).toThrow();

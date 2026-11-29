@@ -39,6 +39,12 @@ is not a substitute for those controls, backups or TLS.
   access, which means no approval prompts and no sandbox; a default can be changed in Settings, and
   approvals in the other modes always go to the browser, never to an automatic reviewer configured
   for Codex. Set `TRINE_ENGINES=claude` to turn this off.
+- The same applies to a signed-in Antigravity CLI (`agy`, agent 0.32.0 or later): paired devices can
+  list and read agy's local sessions and run agy on the machine through `agy acp`. The agent does not
+  read agy's credentials itself. New Gemini sessions default to full access, which runs them in an agy
+  process started with `--dangerously-skip-permissions` (no approval prompts at all); the default can
+  be changed in Settings, and in the other modes approvals go to the browser. Set
+  `TRINE_ENGINES=claude,codex` to turn Gemini off.
 - When an engine was installed with apt, a paired device can make the agent run `sudo -n apt-get update`
   and `sudo -n apt-get install --only-upgrade -y <package>`. The commands are fixed and the package name
   comes from `dpkg-query`, not from the client. This only works if you gave the agent's user passwordless
