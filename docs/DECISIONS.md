@@ -219,8 +219,10 @@ Gemini 作为第三个引擎接入（agent 0.32.0），走 Antigravity CLI 的 `
 Gemini CLI 已被 agy 取代，不再适配。交互框架沿用 D20，没有新增协议字段；router 的引擎分派从按 Codex 写死改成一张「引擎 id → 引擎、
 默认模型、模式校验」的表，manager 仍只认一个外部会话目录，由 app 把 Codex、Gemini 的目录合起来。
 
-**集成。** agy 的 ACP 能力齐全（1.5.18 实测）：`session/new`、`resume`（不重放）、`load`（应答前重放完历史）、`list`、`close`、`cancel`，
-`set_mode`、`set_config_option`（模型、思考强度），审批走 `session/request_permission`，用量、标题、配置变化都经 `session/update` 推来。
+**集成。** agy 的 ACP 能力齐全（1.5.18 / 1.5.20 实测）：`session/new`、`resume`（不重放）、`load`（应答前重放完历史）、`list`、`close`、`cancel`，
+`set_mode`、`set_config_option`（模型、思考强度），审批走 `session/request_permission`，交互提问（`ask_question`）在活跃进程声明
+`clientCapabilities.elicitation = { form: {} }` 后走 `elicitation/create`（包括 `--dangerously-skip-permissions` 进程；由 agent 转成
+trine 的 `AskUserQuestion` 提问卡并把答案编码回 `q<n>` / `q<n>_other`），用量、标题、配置变化都经 `session/update` 推来。
 D20 不用 ACP 是因为 Claude 会退化；agy 本来就只有这一种结构化接口，没有这个顾虑。
 
 **进程。** 三个 agy 进程，惰性启动、空闲退出，都带 `--process-per-session`：agy 进程会缓存会话，同一进程 close 再 load 读到的仍是旧内容，

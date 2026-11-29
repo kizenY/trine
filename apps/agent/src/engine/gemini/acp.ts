@@ -46,6 +46,8 @@ export interface AcpCallOptions {
 export interface AcpClientOptions {
   spawn: SpawnAcp;
   clientVersion: string;
+  /** 声明支持 ACP form elicitation（用于 agy 的 ask_question 交互提问）；只读进程不声明 */
+  elicitation?: boolean;
   callTimeoutMs?: number;
   initTimeoutMs?: number;
   idleMs?: number;
@@ -241,8 +243,12 @@ export class AcpClient {
       'initialize',
       {
         protocolVersion: ACP_PROTOCOL_VERSION,
-        // 不代读写文件、不提供终端：Gemini 自己在本机执行，权限由审批把关
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        // 不代读写文件、不提供终端：Gemini 自己在本机执行，权限由审批把关；活跃进程声明 form elicitation 以接 ask_question
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          ...(this.#options.elicitation === true ? { elicitation: { form: {} } } : {}),
+        },
         clientInfo: { name: 'trine', title: 'trine', version: this.#options.clientVersion },
       },
       this.#initTimeoutMs,

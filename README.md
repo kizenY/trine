@@ -133,7 +133,8 @@ the agent runs on your own computer.
   while a Codex session is replying or has queued messages; idle sessions resume on the next message.
 - With agent 0.32.0 or later, runs Gemini through the Antigravity CLI (`agy acp`) when the machine
   has a signed-in `agy`: start and continue sessions (including ones from the `agy` terminal UI),
-  streaming, approvals, stop, queued messages, images and files. The new-session sheet and session
+  streaming, approvals, interactive questions (`ask_question` via ACP form elicitation, including in
+  完全访问), stop, queued messages, images and files. The new-session sheet and session
   settings offer agy's models (Gemini, and the other models agy offers) with their thinking levels, and
   the permission modes 计划 / 询问 / 自动改文件 / 自动 / 完全访问. New Gemini sessions default to
   完全访问; change it in Settings. 完全访问 has no ACP mode, so those sessions run in a separate agy

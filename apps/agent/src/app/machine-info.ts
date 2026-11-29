@@ -89,7 +89,9 @@ import type {
 // - 0.32.0 起支持 Gemini 引擎（Antigravity CLI 的 `agy acp`，engines[] 里 id `gemini`）；协议不变
 // - 0.32.1 起重连补发按 (流 × 发送方) 各发 sync.request，带 senderDeviceId（服务端的 c2a 按发送方
 //   分子流，issue #3）；旧服务端忽略该字段，补发多一些但仍正确
-export const AGENT_VERSION = '0.32.1';
+// - 0.32.2 起 Gemini 活跃进程声明 ACP form elicitation，ask_question 经 elicitation/create 走
+//   AskUserQuestion 提问卡与 waitingFor='question'（含完全访问进程）；协议不变
+export const AGENT_VERSION = '0.32.2';
 
 export function buildMachineInfo(input: {
   name: string;

@@ -196,6 +196,7 @@ export class GeminiEngine implements GeminiSessionClient {
             throw new AcpError('没有 agy 可执行文件');
           }),
         clientVersion: options.clientVersion ?? '0',
+        elicitation: name !== 'reader',
         ...options.clientOptions,
         ...(name === 'reader' ? { idleMs: options.clientOptions?.idleMs ?? READER_IDLE_MS } : {}),
         now: this.#now,
@@ -368,9 +369,13 @@ export class GeminiEngine implements GeminiSessionClient {
     const sessionId = str(params['sessionId']);
     if (sessionId === undefined) return false;
     if (where === 'reader') {
-      // 读历史时不该有审批；万一有，不批
+      // 读历史时不该有审批或提问；万一有，直接取消
       if (method === 'session/request_permission') {
         reply({ outcome: { outcome: 'cancelled' } });
+        return true;
+      }
+      if (method === 'elicitation/create') {
+        reply({ action: 'cancel' });
         return true;
       }
       return false;

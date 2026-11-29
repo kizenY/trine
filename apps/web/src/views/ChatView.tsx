@@ -92,7 +92,7 @@ import {
 } from '@/lib/reducer.ts';
 import { timelineKey } from '@/lib/storage.ts';
 import { CLAUDE_ENGINE_ID } from '@trine/core';
-import { capabilitiesOf, engineModeLabel, engineOf, hasMultipleEngines, sessionEngineTag } from '@/lib/engine-model.ts';
+import { capabilitiesOf, engineModeLabel, engineOf, engineTag, hasMultipleEngines, sessionEngineTag } from '@/lib/engine-model.ts';
 import { EngineIcon } from '@/components/shell/EngineIcon.tsx';
 import { formatCost } from '@/lib/format.ts';
 import { waitingForOfTool } from '@/lib/waiting.ts';
@@ -821,6 +821,7 @@ export function ChatView(): React.JSX.Element {
           bgTasks={bgTasks}
           bgStale={bgStale}
           handlers={handlers}
+          engineName={sessionEngine === undefined ? undefined : engineTag(sessionEngine)}
           planOptions={agentSupportsPlanOptions(machine?.info?.agentVersion) && engineCaps.planMode === true}
           // machine.info 还没到时不下「版本过旧」的结论（评审 m4）
           subagentHistory={

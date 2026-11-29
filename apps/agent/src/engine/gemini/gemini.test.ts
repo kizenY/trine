@@ -16,6 +16,22 @@ describe('映射', () => {
     expect(toolFromAcp({ name: 'run_command', rawInput: { CommandLine: 'ls -a' }, kind: 'execute', title: 'ls -a' }).toolName).toBe('Shell');
     expect(toolFromAcp({ kind: 'edit', title: 'Edit a.ts', locations: [{ path: '/p/a.ts' }] })).toMatchObject({ toolName: 'Edit', filePath: '/p/a.ts' });
     expect(toolFromCall('srv__do_it', { a: 1 }).toolName).toBe('mcp__srv__do_it');
+    expect(
+      toolFromCall(
+        'ask_question',
+        {
+          questions: [
+            { question: 'Pick a color', is_multi_select: false, options: ['(Recommended) Red', 'Blue'] },
+            { question: 'Pick fruits', is_multi_select: true, options: ['Apple', 'Banana'] },
+          ],
+        },
+        'Run ask_question',
+      ),
+    ).toEqual({
+      toolName: 'AskUserQuestion',
+      argSummary: 'Pick a color 等 2 个问题',
+      argDetail: '1. Pick a color\n  - (Recommended) Red\n  - Blue\n2. Pick fruits（多选）\n  - Apple\n  - Banana',
+    });
   });
 
   test('run_command 的输出：去掉起止时间，按退出码判成败', () => {
@@ -466,5 +482,185 @@ describe('GeminiEngine / GeminiSession（agy acp）', () => {
     expect(engine.summary().version).toBe('1.6.0');
     expect(changes).toBeGreaterThanOrEqual(3);
     engine.dispose();
+  });
+
+  test('initialize：main 与 full 声明 form elicitation，reader 不声明', async () => {
+    const h = harness(
+      { 'session/prompt': () => ({ stopReason: 'end_turn' }) },
+      { 'session/list': () => ({ sessions: [] }) },
+    );
+    await h.engine.startThread({ cwd: '/p', model: 'default' });
+    await h.engine.startThread({ cwd: '/p', model: 'default', engineMode: 'default' });
+    await h.engine.listSessions();
+
+    const caps = (fake: FakeAcp) =>
+      (fake.calls.find((c) => c.method === 'initialize')!.params as { clientCapabilities: Record<string, unknown> }).clientCapabilities;
+    expect(caps(h.main)).toMatchObject({ elicitation: { form: {} } });
+    expect(caps(h.full)).toMatchObject({ elicitation: { form: {} } });
+    expect(caps(h.reader)).not.toHaveProperty('elicitation');
+  });
+
+  test('ask_question 经 elicitation/create 走 AskUserQuestion 提问卡：waitingFor=question，提交答案编码回 ACP 并带 updatedInput', async () => {
+    let elicitationResult: unknown;
+    const elicitationParams = {
+      sessionId: SID,
+      toolCallId: 'tc-ask',
+      mode: 'form',
+      message: 'The agent has 2 questions.',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1: {
+            type: 'string',
+            title: 'Pick a color',
+            oneOf: [
+              { const: '1', title: '(Recommended) Red' },
+              { const: '2', title: 'Blue' },
+            ],
+          },
+          q1_other: { type: 'string', title: 'Other' },
+          q2: {
+            type: 'array',
+            title: 'Pick fruits',
+            items: {
+              anyOf: [
+                { const: '1', title: 'Apple' },
+                { const: '2', title: 'Banana' },
+              ],
+            },
+          },
+          q2_other: { type: 'string', title: 'Other' },
+        },
+      },
+    };
+    const h = harness({
+      'session/prompt': async (params, ctx) => {
+        const sid = (params as { sessionId: string }).sessionId;
+        const call = {
+          toolCallId: 'tc-ask',
+          name: 'ask_question',
+          rawInput: {
+            questions: [
+              { question: 'Pick a color', is_multi_select: false, options: ['(Recommended) Red', 'Blue'] },
+              { question: 'Pick fruits', is_multi_select: true, options: ['Apple', 'Banana'] },
+            ],
+          },
+          kind: 'other',
+          title: 'Run ask_question',
+        };
+        ctx.update(sid, { sessionUpdate: 'tool_call', ...call, status: 'in_progress' });
+        ctx.update(sid, { sessionUpdate: 'tool_call_update', ...call, status: 'pending' });
+        elicitationResult = await ctx.request('elicitation/create', elicitationParams);
+        ctx.update(sid, { sessionUpdate: 'tool_call_update', ...call, status: 'completed' });
+        ctx.update(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Noted.' } });
+        return { stopReason: 'end_turn' };
+      },
+    });
+    // 完全访问模式下也同样触发交互提问
+    const session = newSession(h, { engineMode: 'full' });
+    session.send('c1', 'ask me');
+    await waitFor(() => h.events.some((e) => e.type === 'permission.request'), '提问');
+
+    const req = h.events.find((e) => e.type === 'permission.request') as {
+      requestId: string;
+      toolName: string;
+      input: { questions: unknown[] };
+      options?: unknown;
+    };
+    expect(req.toolName).toBe('AskUserQuestion');
+    expect(req.options).toBeUndefined();
+    expect(session.meta().waitingFor).toBe('question');
+    expect(session.permissions.snapshot()).toEqual([
+      expect.objectContaining({ requestId: req.requestId, toolName: 'AskUserQuestion' }),
+    ]);
+    expect(session.permissions.snapshot()[0]).not.toHaveProperty('options');
+
+    const updatedInput = {
+      ...req.input,
+      answers: {
+        'Pick a color': 'Custom purple',
+        'Pick fruits': 'Apple, Mango',
+      },
+    };
+    expect(session.respondPermission({ requestId: req.requestId, verdict: 'allow', updatedInput, resolvedBy: 'web-1' })).toBe(true);
+    await waitFor(() => h.events.some((e) => e.type === 'run.done'), 'run.done');
+
+    expect(elicitationResult).toEqual({
+      action: 'accept',
+      content: { q1_other: 'Custom purple', q2: ['1'], q2_other: 'Mango' },
+    });
+    expect(h.events.find((e) => e.type === 'permission.resolved')).toMatchObject({
+      requestId: req.requestId,
+      verdict: 'allow',
+      updatedInput,
+      resolvedBy: 'web-1',
+    });
+    expect(h.events.find((e) => e.type === 'tool.start')).toMatchObject({
+      toolName: 'AskUserQuestion',
+      argSummary: 'Pick a color 等 2 个问题',
+    });
+  });
+
+  test('ask_question：跳过回 decline，非法回答降级跳过，停止发 session/cancel 并回 cancel，非提问 elicitation 回 -32601', async () => {
+    let declined: unknown;
+    let badAnswer: unknown;
+    let unsupported: unknown;
+    const oneQ = {
+      sessionId: SID,
+      mode: 'form',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q1: { type: 'string', title: 'Choice', oneOf: [{ const: '1', title: 'A' }] },
+          q1_other: { type: 'string', title: 'Other' },
+        },
+      },
+    };
+    const h = harness({
+      'session/prompt': async (_params, ctx) => {
+        declined = await ctx.request('elicitation/create', oneQ);
+        badAnswer = await ctx.request('elicitation/create', oneQ);
+        unsupported = await ctx.request('elicitation/create', { sessionId: SID, mode: 'url', url: 'https://example.com' });
+        return { stopReason: 'end_turn' };
+      },
+    });
+    const session = newSession(h, { engineMode: 'default' });
+    session.send('c1', 'go');
+
+    // 第 1 个：用户点跳过
+    await waitFor(() => h.events.filter((e) => e.type === 'permission.request').length === 1, '提问 1');
+    const req1 = h.events.filter((e) => e.type === 'permission.request')[0] as { requestId: string };
+    session.respondPermission({ requestId: req1.requestId, verdict: 'deny' });
+
+    // 第 2 个：旧客户端发来不带 answers 的 allow → 降级 decline + error.transient
+    await waitFor(() => h.events.filter((e) => e.type === 'permission.request').length === 2, '提问 2');
+    const req2 = h.events.filter((e) => e.type === 'permission.request')[1] as { requestId: string };
+    session.respondPermission({ requestId: req2.requestId, verdict: 'allow' });
+
+    await waitFor(() => h.events.some((e) => e.type === 'run.done'), 'run.done');
+    expect(declined).toEqual({ action: 'decline' });
+    expect(badAnswer).toEqual({ action: 'decline' });
+    expect(unsupported).toEqual({ error: { code: -32601, message: 'not supported by this client' } });
+    expect(h.events.some((e) => e.type === 'error.transient')).toBe(true);
+
+    // 停止：挂起的提问回 action: cancel，并发 session/cancel
+    let release: ((v: unknown) => void) | undefined;
+    let cancelled: Promise<unknown> | undefined;
+    const h2 = harness({
+      'session/prompt': (_params, ctx) => {
+        cancelled = ctx.request('elicitation/create', oneQ);
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      },
+      'session/cancel': () => release?.({ stopReason: 'cancelled' }),
+    });
+    const session2 = newSession(h2, { engineMode: 'default' });
+    session2.send('c2', 'stop me');
+    await waitFor(() => h2.events.some((e) => e.type === 'permission.request'), '挂起提问');
+    await session2.stop();
+    await waitFor(() => session2.state === 'stopped', 'stopped');
+    expect(await cancelled).toEqual({ action: 'cancel' });
+    expect(h2.main.notifications.map((n) => n.method)).toEqual(['session/cancel']);
   });
 });
