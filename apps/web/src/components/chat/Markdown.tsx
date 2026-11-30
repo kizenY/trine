@@ -58,7 +58,16 @@ import { code } from '@streamdown/code';
 import { ImageIcon } from 'lucide-react';
 import { useResolvedTheme } from '@/app/theme.ts';
 import { mermaid } from './mermaid-plugin.ts';
-import { decodeHref, detectPath, isLocalHref, resolveRelative, type DetectedPath } from '@/components/files/file-model.ts';
+import {
+  decodeHref,
+  detectFileUriPath,
+  detectPath,
+  headingFragment,
+  isLocalHref,
+  parseFileUri,
+  resolveRelative,
+  type DetectedPath,
+} from '@/components/files/file-model.ts';
 import {
   FileBaseContext,
   FileDocAnchorContext,
@@ -147,8 +156,9 @@ function FileAwareLink({
   className,
   node: _node,
   'data-file-href': fileHref,
+  'data-file-uri': fileUriFlag,
   ...props
-}: React.ComponentProps<'a'> & { node?: unknown; 'data-file-href'?: string }): React.JSX.Element {
+}: React.ComponentProps<'a'> & { node?: unknown; 'data-file-href'?: string; 'data-file-uri'?: string }): React.JSX.Element {
   const links = useFileLinks();
   const base = useContext(FileBaseContext);
   const anchors = useContext(FileDocAnchorContext);
@@ -176,11 +186,17 @@ function FileAwareLink({
         </a>
       );
     }
-    // 先去掉 ?query / #锚点 再解码（文件名里的 %23 解码后是 #，不能再被当锚点切掉）；锚点单独带给打开 intent
-    const { path: href, fragment } = splitHref(fileHref);
-    const target = base === undefined ? href : resolveRelative(base, href);
-    // 聊天里只认像路径的（`[x](foo)` 这种裸词不算）；文件里的相对链接都当文件
-    const detected = base === undefined ? detectPath(target) : { path: target, dir: target.endsWith('/') };
+    // 先去掉 ?query / #锚点 再解码（文件名里的 %23 解码后是 #，不能再被当锚点切掉）；行号锚点（#L10-L20）不当标题锚点
+    const { path: rawPath, fragment: rawFragment } = splitHref(fileHref);
+    const fragment = headingFragment(rawFragment);
+    const target = base === undefined ? rawPath : resolveRelative(base, rawPath);
+    // 显式 file:// URI 允许空格与无扩展名文件；聊天里普通链接只认像路径的（`[x](foo)` 这种裸词不算）；文件里的相对链接都当文件
+    const detected =
+      fileUriFlag === '1'
+        ? detectFileUriPath(rawPath)
+        : base === undefined
+          ? detectPath(target)
+          : { path: target, dir: target.endsWith('/') };
     if (detected !== undefined) {
       // 指回本文件的 `a.md#x`：普通点击当成同文件锚点；显式 side（Alt）优先，照常走 intent
       const sameFile = anchors !== null && base !== undefined && !detected.dir && detected.path === base && fragment !== undefined;
@@ -192,9 +208,9 @@ function FileAwareLink({
           {...(fragment === undefined ? {} : { 'data-fragment': fragment })}
           title={detected.path}
           onClick={(e) => {
-            const target = targetForClick(e);
-            if (sameFile && target !== 'side') anchors.jump(fragment, { focus: true });
-            else links.open(intentFor(detected, target, fragment));
+            const openTarget = targetForClick(e);
+            if (sameFile && openTarget !== 'side') anchors.jump(fragment, { focus: true });
+            else links.open(intentFor(detected, openTarget, fragment));
           }}
           className={cn('text-brand-ink cursor-pointer text-left underline', className)}
         >
@@ -328,6 +344,27 @@ function addSourceLines(tree: HastNode): void {
 }
 
 /**
+ * 内部中转前缀：streamdown 的默认 sanitize 会剥掉 `file:` 协议（导致后续 harden 把它标成 `[blocked]`），
+ * 但放行 `streamdown:`。在 sanitize 之前把**合法的本机 `file://` 链接**改写成此前缀，不放宽 sanitize；
+ * 紧接着在 sanitize 之后由 stashLocalUrls 还原进 `data-file-href` 并把 `href` 换成 `/`，不会流到 DOM。
+ */
+const FILE_URI_MARKER = 'streamdown:trine-file:';
+
+function rewriteFileUris(tree: HastNode, doc: boolean): void {
+  const props = tree.properties;
+  if (tree.type === 'element' && props !== undefined) {
+    if (tree.tagName === 'a' && typeof props['href'] === 'string') {
+      const path = parseFileUri(props['href']);
+      if (path !== undefined) props['href'] = `${FILE_URI_MARKER}${path}`;
+    } else if (doc && tree.tagName === 'img' && typeof props['src'] === 'string') {
+      const path = parseFileUri(props['src']);
+      if (path !== undefined) props['src'] = path;
+    }
+  }
+  for (const child of tree.children ?? []) rewriteFileUris(child, doc);
+}
+
+/**
  * 在 harden 之前把本地链接（以及文件预览里的本地图片）的**原始**地址存进 `data-file-href`，
  * 地址本身换成占位 `/`：harden 会把 `../x.md` 归一成 `/x.md`、把 `docs/a.md` 这种裸相对路径
  * 直接拦成 [blocked]，组件拿不到原文就没法按文件目录解析。放在 sanitize 之后，自定义属性不会被剥。
@@ -337,9 +374,15 @@ function stashLocalUrls(tree: HastNode, doc: boolean): void {
   const props = tree.properties;
   if (tree.type === 'element' && props !== undefined) {
     const href = props['href'];
-    if (tree.tagName === 'a' && typeof href === 'string' && (isLocalHref(href) || (doc && href.length > 1 && href.startsWith('#')))) {
-      props['dataFileHref'] = href;
-      props['href'] = '/'; // harden 认得的同源路径（`#`、裸相对路径会被它拦掉）；组件不用它
+    if (tree.tagName === 'a' && typeof href === 'string') {
+      if (href.startsWith(FILE_URI_MARKER)) {
+        props['dataFileHref'] = href.slice(FILE_URI_MARKER.length);
+        props['dataFileUri'] = '1';
+        props['href'] = '/';
+      } else if (isLocalHref(href) || (doc && href.length > 1 && href.startsWith('#'))) {
+        props['dataFileHref'] = href;
+        props['href'] = '/'; // harden 认得的同源路径（`#`、裸相对路径会被它拦掉）；组件不用它
+      }
     } else if (doc && tree.tagName === 'img' && typeof props['src'] === 'string' && isLocalHref(props['src'])) {
       props['dataFileHref'] = props['src'];
       props['src'] = '/';
@@ -348,8 +391,14 @@ function stashLocalUrls(tree: HastNode, doc: boolean): void {
   for (const child of tree.children ?? []) stashLocalUrls(child, doc);
 }
 
-// 两个插件必须是**不同名**的具名函数：streamdown 按插件函数名缓存 unified 处理器，
+// 各变体插件必须是**不同名**的具名函数：streamdown 按插件函数名缓存 unified 处理器，
 // 同名（或都是匿名箭头函数）会让聊天与文件预览共用同一个处理器
+function rehypeRewriteChatFileUris() {
+  return (tree: HastNode): void => rewriteFileUris(tree, false);
+}
+function rehypeRewriteDocFileUris() {
+  return (tree: HastNode): void => rewriteFileUris(tree, true);
+}
 function rehypeStashFileLinks() {
   return (tree: HastNode): void => stashLocalUrls(tree, false);
 }
@@ -359,9 +408,9 @@ function rehypeStashFileLinksAndImages() {
 
 type Pluggable = NonNullable<StreamdownProps['rehypePlugins']>[number];
 const { raw, sanitize, harden } = defaultRehypePlugins as Record<'raw' | 'sanitize' | 'harden', Pluggable>;
-const fileRehypePlugins: Pluggable[] = [raw, sanitize, rehypeStashFileLinks, harden];
-// 文件预览：raw → sanitize → 文件链接保护 / 标题 slug → harden（不放宽 sanitize）
-const fileDocRehypePlugins: Pluggable[] = [raw, sanitize, rehypeStashFileLinksAndImages, rehypeFileDocHeadingSlugs, harden];
+const fileRehypePlugins: Pluggable[] = [raw, rehypeRewriteChatFileUris, sanitize, rehypeStashFileLinks, harden];
+// 文件预览：raw → file:// 预写 → sanitize → 文件链接保护 / 标题 slug → harden（不放宽 sanitize）
+const fileDocRehypePlugins: Pluggable[] = [raw, rehypeRewriteDocFileUris, sanitize, rehypeStashFileLinksAndImages, rehypeFileDocHeadingSlugs, harden];
 
 /**
  * 扩展给的详情文本（`restricted`）更严：图片一律不渲染（同源相对图片也会把文本带进请求 URL、

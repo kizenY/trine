@@ -17,6 +17,11 @@ const BARE_EXT = new Set(
 const FORBIDDEN = /[\s`'"<>|*?(){}[\]\\,;]/;
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const LINE_SUFFIX = /(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/;
+/** 本机 `file://` URL（`file:///abs`、`file://localhost/abs`、`file:/abs`）；拒绝远程主机与 `//` 协议相对路径 */
+const FILE_URI = /^file:(?:\/\/(?:localhost)?)?(\/(?!\/).*)$/i;
+/** 编辑器 / agent 链接附带的行号锚点（`#L10`、`#L10-L20`），不是 markdown 标题锚点 */
+const LINE_FRAGMENT = /^L\d+(?:-L?\d+)?$/i;
+const COLON_LINE = /:\d+(?::\d+)?$/;
 
 export interface DetectedPath {
   /** 去掉行号后缀后的路径 */
@@ -78,6 +83,30 @@ export function resolveRelative(fromFile: string, href: string): string {
  */
 export function isLocalHref(href: string): boolean {
   return href !== '' && !href.startsWith('#') && !href.startsWith('//') && !href.includes('\\') && !SCHEME.test(href.trim());
+}
+
+/**
+ * 本机 `file://` 链接（`file:///abs/path`、`file://localhost/abs/path`、`file:/abs/path`，
+ * 可带 `?`/`#`）→ 去掉协议后的 POSIX 绝对路径（未解码）。远程主机、协议相对路径、反斜杠、空字节拒绝。
+ */
+export function parseFileUri(href: string): string | undefined {
+  const trimmed = href.trim();
+  if (trimmed.includes('\\') || trimmed.includes('\0')) return undefined;
+  const m = FILE_URI.exec(trimmed);
+  return m === null ? undefined : m[1];
+}
+
+/** `file://` 解码后的绝对路径 → 打开目标（去掉 `:行[:列]` 后缀，允许空格与无扩展名文件，拒绝裸 `/` 与空字节） */
+export function detectFileUriPath(decoded: string): DetectedPath | undefined {
+  if (decoded.includes('\0') || decoded.length > 4096) return undefined;
+  const path = decoded.replace(COLON_LINE, '');
+  if (!path.startsWith('/') || path.startsWith('//') || path.length <= 1) return undefined;
+  return { path, dir: path.endsWith('/') };
+}
+
+/** 去掉编辑器 / agent 链接附带的行号锚点（`#L10`、`#L10-L20`），保留真正的 markdown 标题锚点 */
+export function headingFragment(fragment: string | undefined): string | undefined {
+  return fragment === undefined || fragment === '' || LINE_FRAGMENT.test(fragment) ? undefined : fragment;
 }
 
 /** 相对根目录的展示路径（不在根下就原样返回） */

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   absoluteFilePath,
+  detectFileUriPath,
   isUnder,
   normalizeDirInput,
   pathCrumbs,
@@ -8,9 +9,11 @@ import {
   detectPath,
   displayPath,
   fenceCode,
+  headingFragment,
   isLocalHref,
   languageOf,
   parentDir,
+  parseFileUri,
   resolveRelative,
   visibleEntries,
 } from './file-model.ts';
@@ -69,6 +72,40 @@ describe('链接与路径', () => {
     for (const h of ['', '#top', '//evil/x', '/\\evil/x', 'https://x', ' javascript:alert(1)', 'data:text/html,x']) {
       expect(isLocalHref(h)).toBe(false);
     }
+  });
+
+  test('parseFileUri / detectFileUriPath / headingFragment', () => {
+    expect(parseFileUri('file:///w/repo/overview.md')).toBe('/w/repo/overview.md');
+    expect(parseFileUri('file:///w/repo/overview.md#L10-L20')).toBe('/w/repo/overview.md#L10-L20');
+    expect(parseFileUri('file://localhost/w/repo/overview.md')).toBe('/w/repo/overview.md');
+    expect(parseFileUri('FILE:/w/repo/overview.md')).toBe('/w/repo/overview.md');
+    for (const bad of [
+      'file://evil.example/etc/passwd',
+      'file:////evil.example/share/a.md',
+      'file:///w/a\\b.md',
+      'file:///w/a\0b.md',
+      'file://relative/a.md',
+      'https://example.com/a.md',
+      'docs/a.md',
+    ]) {
+      expect(parseFileUri(bad)).toBeUndefined();
+    }
+
+    expect(detectFileUriPath('/w/repo/My Doc.md')).toEqual({ path: '/w/repo/My Doc.md', dir: false });
+    expect(detectFileUriPath('/w/repo/Makefile')).toEqual({ path: '/w/repo/Makefile', dir: false });
+    expect(detectFileUriPath('/w/repo/a.ts:12:5')).toEqual({ path: '/w/repo/a.ts', dir: false });
+    expect(detectFileUriPath('/w/repo/docs/')).toEqual({ path: '/w/repo/docs/', dir: true });
+    expect(detectFileUriPath('/')).toBeUndefined();
+    expect(detectFileUriPath('//host/a.md')).toBeUndefined();
+    expect(detectFileUriPath('/w/a\0b.md')).toBeUndefined();
+
+    expect(headingFragment('L10')).toBeUndefined();
+    expect(headingFragment('L10-L20')).toBeUndefined();
+    expect(headingFragment('l5-10')).toBeUndefined();
+    expect(headingFragment('安装步骤')).toBe('安装步骤');
+    expect(headingFragment('usage')).toBe('usage');
+    expect(headingFragment('')).toBeUndefined();
+    expect(headingFragment(undefined)).toBeUndefined();
   });
 
   test('resolveRelative：相对文件所在目录，去锚点', () => {

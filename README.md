@@ -32,10 +32,12 @@ the agent runs on your own computer.
   Attachments are encrypted in the browser and relayed as ciphertext; small images go to
   Claude inline, other files are saved on the agent's machine and handed over by path.
 - Views files on the agent machine without SSH: preview buttons on Read/Write/Edit tool cards,
-  clickable paths in messages, and "浏览文件" in the session menu to browse the session's
-  working directory. Markdown is rendered (relative links open the linked file), text and code
-  are highlighted, PDFs open in the browser's viewer, images are shown, anything else can be
-  downloaded. Read-only; limited to the session directory plus the machine's trusted
+  clickable paths (including local `file://` links) in messages, and "浏览文件" in the session menu
+  to browse the session's working directory. Markdown is rendered (relative links open the linked
+  file), text and code are highlighted, PDFs open in the browser's viewer, images are shown,
+  anything else can be downloaded. Read-only; limited to the session directory (plus its verified
+  linked git worktrees when the repo root is in scope, with automatic fallback when a file exists
+  only in a worktree or after a nested worktree has been removed) and the machine's trusted
   directories, and key material such as `.env` and private keys is always refused. The browser
   can go up past the session directory: a directory outside the scope shows what trusting it
   means and offers to trust it, and a "位置" menu jumps to the session directory, a bookmark or any

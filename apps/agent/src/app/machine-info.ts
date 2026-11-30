@@ -91,7 +91,9 @@ import type {
 //   分子流，issue #3）；旧服务端忽略该字段，补发多一些但仍正确
 // - 0.32.2 起 Gemini 活跃进程声明 ACP form elicitation，ask_question 经 elicitation/create 走
 //   AskUserQuestion 提问卡与 waitingFor='question'（含完全访问进程）；协议不变
-export const AGENT_VERSION = '0.32.2';
+// - 0.32.3 起文件查看支持 git worktree：仓库根在范围内时自动包含经双向校验的 linked worktree，
+//   主仓缺失的路径回退到活跃 worktree，已删除的嵌套 worktree 路径回退到主仓；协议不变
+export const AGENT_VERSION = '0.32.3';
 
 export function buildMachineInfo(input: {
   name: string;

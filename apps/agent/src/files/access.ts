@@ -17,9 +17,16 @@
  * `/proc/<pid>/environ` 是同用户可读的进程环境变量（token 常在里面），会话 cwd 设成 `/` 时
  * 原本能读到。
  */
-import { lstat, realpath } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { lstat, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { FsDeniedReason, FsErrorCode } from '@trine/core';
+import {
+  deletedNestedWorktreeRel,
+  discoverGitWorktrees,
+  parseDeletedWorktreeCwd,
+  type GitWorktreeInfo,
+  type WorktreeDir,
+} from './worktree.ts';
 
 const OUT_OF_SCOPE = '不在可浏览的范围内（会话目录或信任目录）';
 const SENSITIVE = '密钥类文件不提供查看';
@@ -123,23 +130,171 @@ export class FileAccess {
   /**
    * 会话的根目录集合：cwd 在前（相对路径相对它），不存在的跳过。
    *
-   * 信任目录每次按**当前**真实路径复查：加入时校验过，但存的是字面路径，之后它（或某级祖先）
-   * 可能被换成指向 `/` 或密钥类目录的链接——这时不当根用，免得「不能信任 /」被绕过。
+   * - 信任目录每次按**当前**真实路径复查：加入时校验过，但存的是字面路径，之后它（或某级祖先）
+   *   可能被换成指向 `/` 或密钥类目录的链接——这时不当根用，免得「不能信任 /」被绕过。
+   * - 若 cwd 所在 git 仓库的根本身在范围内，仓库下经双向校验的 linked worktree（不含 `/`、密钥类目录、
+   *   也不含 cwd 的祖先目录）一并纳入本会话范围，让主仓会话能直接打开 worktree 里的文件。
+   * - 若 cwd 指向的嵌套 worktree 已被清理、但主仓库已在允许范围内，把主仓库排在最前供相对路径回退。
    */
   async roots(cwd: string | undefined): Promise<Root[]> {
-    const fixed = [...(cwd === undefined || cwd === '' ? [] : [resolve(cwd)]), ...this.#allow];
+    return (await this.#prepare(cwd)).roots;
+  }
+
+  async #prepare(cwd: string | undefined): Promise<{
+    roots: Root[];
+    worktrees: GitWorktreeInfo | undefined;
+    deletedCwdSubRel: string | undefined;
+  }> {
+    const cwdResolved = cwd === undefined || cwd === '' ? undefined : resolve(cwd);
+    const fixed = [...(cwdResolved === undefined ? [] : [cwdResolved]), ...this.#allow];
     const trusted = this.#trusted().map((p) => resolve(p));
     const out: Root[] = [];
     const seen = new Set<string>();
+    let cwdReal: string | undefined;
     for (const [path, isTrusted] of [...fixed.map((p) => [p, false] as const), ...trusted.map((p) => [p, true] as const)]) {
       if (seen.has(path)) continue;
       seen.add(path);
       const real = await realpath(path).catch(() => undefined);
       if (real === undefined) continue;
       if (isTrusted && (real === '/' || (await this.isSensitivePath(real)))) continue;
+      if (path === cwdResolved && !isTrusted) cwdReal = real;
       out.push({ path, real });
     }
-    return out;
+
+    let worktrees: GitWorktreeInfo | undefined;
+    let deletedCwdSubRel: string | undefined;
+    if (cwdResolved !== undefined && cwdReal !== undefined) {
+      worktrees = await discoverGitWorktrees(cwdResolved);
+      // 仅当 cwd 所在仓库根自身已在范围内时，才把该仓库经双向校验的外部 linked worktree 纳入本会话根
+      if (worktrees !== undefined && out.some((r) => isWithin(worktrees!.repoReal, r.real))) {
+        for (const wt of worktrees.worktrees) {
+          if (seen.has(wt.path) || out.some((r) => r.real === wt.real)) continue;
+          if (wt.real === '/' || isWithin(cwdReal, wt.real)) continue;
+          if ((await this.isSensitivePath(wt.path)) || (await this.isSensitivePath(wt.real))) continue;
+          seen.add(wt.path);
+          out.push({ path: wt.path, real: wt.real });
+        }
+      }
+    } else if (cwdResolved !== undefined) {
+      // worktree 目录已删除：仅当主仓库**已经**在允许范围内时，把它作为相对路径基准（绝不借此扩大范围）
+      const parsed = parseDeletedWorktreeCwd(cwdResolved);
+      if (parsed !== undefined) {
+        const mainReal = await realpath(parsed.mainRoot).catch(() => undefined);
+        if (mainReal !== undefined && out.some((r) => isWithin(mainReal, r.real))) {
+          const existingIdx = out.findIndex((r) => r.real === mainReal);
+          const entry: Root = existingIdx === -1 ? { path: parsed.mainRoot, real: mainReal } : out.splice(existingIdx, 1)[0]!;
+          out.unshift(entry);
+          worktrees = await discoverGitWorktrees(parsed.mainRoot);
+          deletedCwdSubRel = parsed.subRel;
+        }
+      }
+    }
+
+    return { roots: out, worktrees, deletedCwdSubRel };
+  }
+
+  /**
+   * 带 worktree 回退的路径解析（供 FileService.read / list 使用）：
+   * 1. 先按正常规则解析；成功直接返回，非 `not_found`（如 `denied`）立刻原样抛出；
+   * 2. 若 `not_found`，在同一 git 仓库的其他活跃 worktree（或已清理 worktree 对应的主仓库）里查找；
+   * 3. 每个候选路径都重新走完整 `resolve(candidate, roots)` 安全校验，多处命中时取最近修改的一份。
+   */
+  async resolveForSession(
+    cwd: string | undefined,
+    input: string | undefined,
+    kind: 'file' | 'dir',
+  ): Promise<{ roots: Root[]; target: Resolved }> {
+    const { roots, worktrees, deletedCwdSubRel } = await this.#prepare(cwd);
+    try {
+      return { roots, target: await this.resolve(input, roots) };
+    } catch (err) {
+      if (!(err instanceof FileAccessError) || err.code !== 'not_found' || input === undefined || worktrees === undefined) {
+        throw err;
+      }
+      const fallback = await this.#worktreeFallback(input, roots, worktrees, deletedCwdSubRel, kind);
+      if (fallback !== undefined) return { roots, target: fallback };
+      throw err;
+    }
+  }
+
+  async #worktreeFallback(
+    input: string,
+    roots: readonly Root[],
+    info: GitWorktreeInfo,
+    deletedCwdSubRel: string | undefined,
+    kind: 'file' | 'dir',
+  ): Promise<Resolved | undefined> {
+    // 允许搜索的备选工作树：所有双向校验的 linked worktree +（当主仓已在 roots 内时）主仓
+    const altRoots: WorktreeDir[] = [...info.worktrees];
+    if (info.isWorktree && info.mainRoot !== undefined && roots.some((r) => isWithin(info.mainRoot!.real, r.real))) {
+      if (!altRoots.some((w) => w.real === info.mainRoot!.real) && info.mainRoot.real !== info.repoReal) {
+        altRoots.push(info.mainRoot);
+      }
+    }
+
+    const candidates: { root: WorktreeDir; rel: string }[] = [];
+    const isAbsOrHome = isAbsolute(input) || input === '~' || input.startsWith('~/');
+
+    if (!isAbsOrHome) {
+      const subRel = deletedCwdSubRel !== undefined && deletedCwdSubRel !== '' ? deletedCwdSubRel : info.cwdRel;
+      if (deletedCwdSubRel !== undefined && deletedCwdSubRel !== '') {
+        // 已删除的嵌套 worktree 带子目录：先试主仓同子目录
+        candidates.push({ root: { path: info.repoRoot, real: info.repoReal }, rel: join(deletedCwdSubRel, input) });
+      }
+      for (const alt of altRoots) {
+        if (subRel !== '') candidates.push({ root: alt, rel: join(subRel, input) });
+        candidates.push({ root: alt, rel: input });
+      }
+    } else {
+      const abs = this.absolute(input, undefined);
+      if (abs === undefined) return undefined;
+      // 已删除的嵌套 worktree 路径（如 `/repo/.claude/worktrees/gone/docs/plan.md`）→ 回退到主仓库与其他活跃 worktree
+      const mainForDeleted = info.mainRoot ?? { path: info.repoRoot, real: info.repoReal };
+      const goneRel =
+        (await deletedNestedWorktreeRel(abs, mainForDeleted.path)) ??
+        (mainForDeleted.real === mainForDeleted.path ? undefined : await deletedNestedWorktreeRel(abs, mainForDeleted.real));
+      if (goneRel !== undefined) {
+        candidates.push({ root: mainForDeleted, rel: goneRel });
+        for (const alt of altRoots) {
+          if (alt.real !== mainForDeleted.real) candidates.push({ root: alt, rel: goneRel });
+        }
+      } else {
+        // 落在当前 repoRoot 下的绝对路径（且不在某个已有 linked worktree 内）→ 在其他 worktree 里找同相对路径
+        const insideKnownWt = info.worktrees.some((wt) => isWithin(abs, wt.path) || isWithin(abs, wt.real));
+        if (!insideKnownWt) {
+          let rel: string | undefined;
+          if (isWithin(abs, info.repoRoot)) rel = relative(info.repoRoot, abs);
+          else if (isWithin(abs, info.repoReal)) rel = relative(info.repoReal, abs);
+          if (rel !== undefined && rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)) {
+            for (const alt of altRoots) candidates.push({ root: alt, rel });
+          }
+        }
+      }
+    }
+
+    if (candidates.length === 0) return undefined;
+
+    const hits: { resolved: Resolved; preferred: boolean; mtimeMs: number }[] = [];
+    const tried = new Set<string>();
+    for (const { root, rel } of candidates) {
+      const candidatePath = resolve(root.path, rel);
+      // 防止 rel 里带 `..` 越出候选 worktree 根
+      if (!isWithin(candidatePath, root.path) || tried.has(candidatePath)) continue;
+      tried.add(candidatePath);
+      let resolved: Resolved;
+      try {
+        resolved = await this.resolve(candidatePath, roots);
+      } catch {
+        continue;
+      }
+      const st = await stat(resolved.real).catch(() => undefined);
+      if (st === undefined) continue;
+      const preferred = kind === 'file' ? st.isFile() : st.isDirectory();
+      hits.push({ resolved, preferred, mtimeMs: st.mtimeMs });
+    }
+    if (hits.length === 0) return undefined;
+    hits.sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.mtimeMs - a.mtimeMs);
+    return hits[0]!.resolved;
   }
 
   /** 真实路径是否密钥类：任一段命中目录黑名单、末段命中文件名黑名单，或在 trine home / 系统伪文件系统里 */

@@ -67,7 +67,9 @@ is not a substitute for those controls, backups or TLS.
   (deleted with the session) and lets Claude read that session's folder without an
   approval prompt. Any paired controller can place files there.
 - File viewing (agent 0.20.0+) lets any paired device read files in a session's
-  working directory, plus the machine's trusted directories: those listed in the agent's
+  working directory (plus bidirectionally verified linked git worktrees of that
+  repository when the repository root itself is in scope, excluding ancestors of
+  the working directory), plus the machine's trusted directories: those listed in the agent's
   `TRINE_FILES_ALLOW`, and (agent 0.24.0+) those in `<home>/files.json`, which any paired
   device can add or remove. This does not give a paired device more than it already has (it can
   start a session in any directory), but a trusted directory stays readable for every session
