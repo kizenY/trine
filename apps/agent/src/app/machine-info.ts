@@ -93,7 +93,9 @@ import type {
 //   AskUserQuestion 提问卡与 waitingFor='question'（含完全访问进程）；协议不变
 // - 0.32.3 起文件查看支持 git worktree：仓库根在范围内时自动包含经双向校验的 linked worktree，
 //   主仓缺失的路径回退到活跃 worktree，已删除的嵌套 worktree 路径回退到主仓；协议不变
-export const AGENT_VERSION = '0.32.3';
+// - 0.32.4 起 Gemini 识别 agy 自更新后旧进程起不了 worker（fork/exec …agy.<n>.old），无请求在途时换新进程，
+//   这一轮自动重发；agy update 后加载着的空闲会话也换新进程；协议不变
+export const AGENT_VERSION = '0.32.4';
 
 export function buildMachineInfo(input: {
   name: string;

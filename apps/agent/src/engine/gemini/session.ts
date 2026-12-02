@@ -22,7 +22,7 @@ import type { SessionRuntimeMeta, StopBgTaskResult } from '../../bridge/session.
 import { toSingleLine } from '../../bridge/summarize.ts';
 import type { EventBody } from '../../bridge/types.ts';
 import type { EngineSession } from '../types.ts';
-import { AcpError, type AcpCallOptions } from './acp.ts';
+import { AcpError, isBinaryGone, type AcpCallOptions } from './acp.ts';
 import { encodeQuestionAnswers, parseQuestionElicitation, type ParsedQuestionElicitation } from './elicitation.ts';
 import { toolResult } from './history.ts';
 import { GEMINI_DEFAULT_MODEL } from './ids.ts';
@@ -47,6 +47,8 @@ export interface GeminiSessionClient {
   detach(sessionId: string, session: GeminiSessionEvents): boolean;
   /** 会话现在加载在哪个进程（undefined = 没加载）：引擎据此持有 / 放开进程，进程空闲才退出 */
   setLoaded(sessionId: string, where: GeminiProcess | undefined): void;
+  /** 进程跑的是已被替换的旧版 agy：没有请求在途就换新进程（同步触发 onExit），返回是否换了 */
+  retireStale?(where: GeminiProcess): boolean;
   /** session/new、session/resume 的应答：引擎记下模型目录 */
   noteSessionResponse?(response: unknown): void;
   /** 认证类失败：引擎把自己标成不可用 */
@@ -238,6 +240,8 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   #lastActivityAt: number;
   #running = false;
   #stopping = false;
+  /** 正在为本会话换掉旧版进程：随之而来的 onExit 不算这一轮失败 */
+  #recovering = false;
   #closed = false;
   /** 这一轮的 session/prompt 已发出：之前到的更新不属于这一轮 */
   #promptSent = false;
@@ -392,36 +396,60 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#heartbeat.start();
     const generation = this.#generation;
     const stale = (): boolean => generation !== this.#generation || this.#closed;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.#ensureLoaded();
+        if (stale()) return;
+        const refused = await this.#applySettings();
+        if (stale()) return;
+        if (refused !== undefined) {
+          // 没切成的模式可能更严：不能按用户以为的权限跑这一轮
+          this.#failTurn('config', refused);
+          return;
+        }
+        if (this.#stopping) {
+          this.#finish('cancelled');
+          return;
+        }
+        const where = this.#loadedIn!;
+        this.#promptSent = true;
+        const result = await this.#client.call(
+          where,
+          'session/prompt',
+          { sessionId: this.sessionId, prompt: toPrompt(next.text, next.content) },
+          { timeoutMs: null },
+        );
+        if (stale()) return;
+        this.#finish(isRecord(result) ? str(result['stopReason']) : undefined);
+        return;
+      } catch (err) {
+        if (stale()) return;
+        // agy 已自更新、主进程起不了 worker：这一轮还没开始跑，换新进程后自动重来一次
+        if (attempt === 0 && isBinaryGone(err) && !this.#stopping && this.#retireStale()) {
+          this.#log(`[gemini] 会话 ${this.sessionId}：agy 已更新，换新进程后重发这一轮`);
+          this.#promptSent = false;
+          continue;
+        }
+        const kind = errorKindOf(err);
+        const raw = err instanceof Error ? err.message : String(err);
+        const message = isBinaryGone(err)
+          ? `agy 已在后台更新，旧进程起不了新会话；其他会话这一轮结束后会自动换新进程，届时重发即可（${raw}）`
+          : raw;
+        if (kind === 'auth') this.#client.noteFailure?.(message, kind);
+        this.#failTurn(kind, message);
+        return;
+      }
+    }
+  }
+
+  /** 换掉旧版 agy 进程：本会话随之卸载（不算这一轮失败），下次 ensureLoaded 在新进程续接 */
+  #retireStale(): boolean {
+    const where = this.#loadedIn ?? processOf(this.#mode ?? this.#reportedMode);
+    this.#recovering = true;
     try {
-      await this.#ensureLoaded();
-      if (stale()) return;
-      const refused = await this.#applySettings();
-      if (stale()) return;
-      if (refused !== undefined) {
-        // 没切成的模式可能更严：不能按用户以为的权限跑这一轮
-        this.#failTurn('config', refused);
-        return;
-      }
-      if (this.#stopping) {
-        this.#finish('cancelled');
-        return;
-      }
-      const where = this.#loadedIn!;
-      this.#promptSent = true;
-      const result = await this.#client.call(
-        where,
-        'session/prompt',
-        { sessionId: this.sessionId, prompt: toPrompt(next.text, next.content) },
-        { timeoutMs: null },
-      );
-      if (stale()) return;
-      this.#finish(isRecord(result) ? str(result['stopReason']) : undefined);
-    } catch (err) {
-      if (stale()) return;
-      const kind = errorKindOf(err);
-      const message = err instanceof Error ? err.message : String(err);
-      if (kind === 'auth') this.#client.noteFailure?.(message, kind);
-      this.#failTurn(kind, message);
+      return this.#client.retireStale?.(where) ?? false;
+    } finally {
+      this.#recovering = false;
     }
   }
 
@@ -1016,7 +1044,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     if (this.#model !== GEMINI_DEFAULT_MODEL) this.#modelDirty = true;
     if (this.#effort !== undefined) this.#effortDirty = true;
     for (const pending of [...this.#pending.values()]) this.#invalidate(pending, 'agy 进程已退出，这个请求已失效');
-    if (this.#running) this.#failTurn('other', 'agy 进程意外退出，发消息可继续');
+    if (this.#running && !this.#recovering) this.#failTurn('other', 'agy 进程意外退出，发消息可继续');
     else this.#onMeta?.(this.meta());
   }
 

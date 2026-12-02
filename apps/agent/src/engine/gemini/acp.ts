@@ -38,6 +38,15 @@ export class AcpError extends Error {
   }
 }
 
+/**
+ * agy 主进程起不了 worker，因为它自己的可执行文件已被换掉（agy 自更新把旧文件改名成 `agy.<n>.old` 再删除；
+ * 实测 1.5.22：`Failed to start a Antigravity process for the session: starting worker: fork/exec
+ * /…/agy.<n>.old: no such file or directory`）。这个主进程以后每个新会话都会这样失败，只能换新进程
+ */
+export function isBinaryGone(err: unknown): boolean {
+  return err instanceof Error && /fork\/exec [^\n]*: no such file or directory/.test(err.message);
+}
+
 export interface AcpCallOptions {
   /** 超时（毫秒）；null = 不设（session/prompt） */
   timeoutMs?: number | null;
@@ -133,6 +142,8 @@ export class AcpClient {
   #startError: Error | undefined;
   #agentVersion: string | undefined;
   #disposed = false;
+  /** 进程跑的是被换掉的旧版（agy 已更新）：没有请求在途时换新进程 */
+  #stale = false;
 
   constructor(options: AcpClientOptions) {
     this.#options = options;
@@ -159,9 +170,19 @@ export class AcpClient {
     try {
       await this.#ensureReady();
       return await this.#request(method, params, options.timeoutMs === undefined ? this.#callTimeoutMs : options.timeoutMs);
+    } catch (err) {
+      if (isBinaryGone(err) && !this.#stale && this.#transport !== undefined) {
+        this.#stale = true;
+        this.#options.log?.('[gemini] agy 可执行文件已被替换（多半是自更新），当前进程起不了新会话，空闲后换新进程');
+      }
+      throw err;
     } finally {
       this.#inFlight -= 1;
-      if (this.#inFlight === 0 && this.#holds === 0) this.#armIdle();
+      if (this.#inFlight === 0) {
+        // 晚一拍再换：让刚应答的调用方先收尾（结束这一轮、或自己调 retireStale 重试）
+        if (this.#stale) setTimeout(() => this.retireStale(), 0);
+        else if (this.#holds === 0) this.#armIdle();
+      }
     }
   }
 
@@ -185,10 +206,23 @@ export class AcpClient {
     if (this.#holds === 0 && this.#inFlight === 0) this.#armIdle();
   }
 
-  /** 空闲时回收进程（agy update 后用）：有会话持有或请求在途时不动，下次调用拉起新版 */
+  /**
+   * agy update 后用：进程标成旧版，没有请求在途就立刻换（加载着的空闲会话按进程退出处理，
+   * 下一条消息自动续接），否则等在途请求都结束再换
+   */
   recycle(): void {
-    if (this.#transport === undefined || this.#holds > 0 || this.#inFlight > 0) return;
-    this.#stop(new AcpError('Gemini 进程已回收'));
+    if (this.#transport === undefined) return;
+    this.#stale = true;
+    this.retireStale();
+  }
+
+  /** 旧版进程在没有请求在途时换掉，返回是否换了（没在跑或本来就不旧也算 false） */
+  retireStale(): boolean {
+    if (!this.#stale || this.#transport === undefined || this.#inFlight > 0 || this.#disposed) return false;
+    this.#options.log?.('[gemini] 换掉旧版 agy 进程，下次调用起新版');
+    this.#stop(new AcpError('Gemini 进程已更新'));
+    this.#options.onExit?.();
+    return true;
   }
 
   /** 立即换掉进程（机器页「重启 Gemini」：换登录后旧进程不重新读）。加载着的会话按进程退出处理 */
@@ -336,6 +370,7 @@ export class AcpClient {
 
   #stop(reason: Error): void {
     this.#clearIdle();
+    this.#stale = false;
     const transport = this.#transport;
     this.#transport = undefined;
     this.#ready = undefined;

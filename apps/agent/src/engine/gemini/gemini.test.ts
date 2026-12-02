@@ -333,6 +333,75 @@ describe('GeminiEngine / GeminiSession（agy acp）', () => {
     expect(methods(h.main).filter((m) => m === 'session/resume').length).toBe(1);
   });
 
+  const GONE = 'Failed to start a Antigravity process for the session: starting worker: fork/exec /synthetic/bin/agy.1.old: no such file or directory';
+
+  test('agy 自更新后旧进程起不了 worker：换新进程并自动重发这一轮', async () => {
+    const h = harness({ 'session/prompt': () => ({ stopReason: 'end_turn' }) });
+    h.main.routes['session/resume'] = () => {
+      if (h.main.spawnCount === 1) throw acpError(-32603, GONE);
+      return fakeSessionResponse();
+    };
+    const session = newSession(h, { resume: true, engineMode: 'default' });
+    session.send('c1', 'go');
+    await waitFor(() => h.events.some((e) => e.type === 'run.done'), 'run.done');
+    expect(h.main.spawnCount).toBe(2);
+    expect(h.main.killed).toBe(1);
+    expect(h.events.some((e) => e.type === 'error.fatal')).toBe(false);
+    expect(h.events.filter((e) => e.type === 'user.message').length).toBe(1);
+    expect(methods(h.main)).toEqual(['initialize', 'session/resume', 'initialize', 'session/resume', 'session/prompt']);
+  });
+
+  test('已加载的会话 prompt 起不了 worker 也换进程重来；其他会话在跑时不换，等它们结束再换', async () => {
+    let release: ((v: unknown) => void) | undefined;
+    const OTHER = '99999999-2222-3333-4444-555555555555';
+    const h = harness({
+      'session/prompt': (p) => {
+        const { sessionId } = p as { sessionId: string };
+        if (sessionId === OTHER) return new Promise((resolve) => (release = resolve));
+        if (h.main.spawnCount === 1) throw acpError(-32603, GONE);
+        return { stopReason: 'end_turn' };
+      },
+    });
+    const other = h.engine.createSession({
+      sessionId: OTHER,
+      cwd: '/synthetic/project',
+      model: 'default',
+      permissionMode: 'default',
+      engine: 'gemini',
+      engineMode: 'default',
+      resume: true,
+      emit: () => {},
+    });
+    other.send('o1', 'long');
+    await waitFor(() => h.main.calls.some((c) => c.method === 'session/prompt'), 'other prompt');
+    const session = newSession(h, { resume: true, engineMode: 'default' });
+    session.send('c1', 'go');
+    await waitFor(() => session.state === 'error', 'error');
+    const fatal = h.events.find((e) => e.type === 'error.fatal') as { message: string } | undefined;
+    expect(fatal?.message).toContain('agy 已在后台更新');
+    expect(h.main.killed).toBe(0);
+    // 另一个会话这一轮结束：没有请求在途，换掉旧进程
+    release?.({ stopReason: 'end_turn' });
+    await waitFor(() => h.main.killed === 1, 'retired');
+    session.send('c2', 'again');
+    await waitFor(() => h.events.some((e) => e.type === 'run.done'), 'run.done');
+    expect(h.main.spawnCount).toBe(2);
+  });
+
+  test('agy update 后有加载着的空闲会话也换进程，下一条消息在新进程续接', async () => {
+    const h = harness({ 'session/prompt': () => ({ stopReason: 'end_turn' }) });
+    const session = newSession(h, { resume: true, engineMode: 'default' });
+    session.send('c1', 'go');
+    await waitFor(() => h.events.some((e) => e.type === 'run.done'), 'run.done');
+    await Bun.sleep(5);
+    h.engine.noteUpdated('9.9.10');
+    expect(h.main.killed).toBe(1);
+    session.send('c2', 'again');
+    await waitFor(() => h.events.filter((e) => e.type === 'run.done').length === 2, 'run.done 2');
+    expect(h.main.spawnCount).toBe(2);
+    expect(h.events.some((e) => e.type === 'error.fatal')).toBe(false);
+  });
+
   test('列表、历史走 reader 进程：load 收集重放再 close，不碰主进程', async () => {
     const h = harness(
       {},

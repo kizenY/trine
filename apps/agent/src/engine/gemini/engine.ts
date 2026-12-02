@@ -127,7 +127,7 @@ export function sessionToMeta(raw: unknown): SessionMeta | undefined {
 }
 
 export type GeminiClient = Pick<AcpClient, 'call' | 'notify' | 'dispose'> &
-  Partial<Pick<AcpClient, 'hold' | 'release' | 'recycle' | 'restart' | 'agentVersion'>>;
+  Partial<Pick<AcpClient, 'hold' | 'release' | 'recycle' | 'retireStale' | 'restart' | 'agentVersion'>>;
 
 export interface GeminiEngineOptions {
   /** 每个进程的 spawn；不给的进程用不了（调用时报错） */
@@ -234,7 +234,7 @@ export class GeminiEngine implements GeminiSessionClient {
     };
   }
 
-  /** `agy update` 跑完：记下装好的版本；空闲的进程回收，下次调用起新版 */
+  /** `agy update` 跑完：记下装好的版本；进程换成新版（有请求在途的等它们结束再换） */
   noteUpdated(version: string): void {
     if (/^\d/.test(version)) this.#installedVersion = version.slice(0, 64);
     for (const name of ['main', 'full', 'reader'] as const) this.#clients[name].recycle?.();
@@ -294,6 +294,10 @@ export class GeminiEngine implements GeminiSessionClient {
     if (this.#sessions.get(sessionId) !== session) return false;
     this.#sessions.delete(sessionId);
     return true;
+  }
+
+  retireStale(where: GeminiProcess): boolean {
+    return this.#clients[where].retireStale?.() ?? false;
   }
 
   setLoaded(sessionId: string, where: GeminiProcess | undefined): void {
