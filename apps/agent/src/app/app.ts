@@ -89,7 +89,7 @@ import { RESERVED_EXT_ID } from '../ext/registry.ts';
 import { Outbox, pushHintFor } from './outbox.ts';
 import { CapabilitiesCache, Router, type EngineRestartOutcome } from './router.ts';
 import { restartCodexDaemon, type CodexDaemonRestart } from '../engine/codex/daemon.ts';
-import { spawnGeminiAcp, type SpawnAcp } from '../engine/gemini/acp.ts';
+import { fileStamp, spawnGeminiAcp, type SpawnAcp } from '../engine/gemini/acp.ts';
 import { GEMINI_ENGINE_ID, GeminiEngine, type GeminiProcessName } from '../engine/gemini/engine.ts';
 import { GEMINI_DEFAULT_BIN, GEMINI_DEFAULT_MODEL } from '../engine/gemini/ids.ts';
 import { isGeminiMode } from '../engine/gemini/modes.ts';
@@ -341,6 +341,7 @@ export class AgentApp {
               : geminiBin !== undefined && injected === undefined
                 ? { probeQuota: (signal) => probeAgyQuota(geminiBin, { signal, now }) }
                 : {}),
+            ...(geminiBin === undefined || injected !== undefined ? {} : { binaryStamp: () => fileStamp(geminiBin) }),
             now,
             log,
             onChange: () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() }),

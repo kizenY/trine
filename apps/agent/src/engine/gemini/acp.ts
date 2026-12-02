@@ -7,6 +7,8 @@
  * 与 Codex 的 app-server 客户端不同：`session/prompt` 要挂到整轮结束（含后台任务）才应答，所以超时
  * 按调用给，可以不设。这一层不解释业务字段，只负责收发。
  */
+import { statSync } from 'node:fs';
+
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const DEFAULT_INIT_TIMEOUT_MS = 30_000;
 const DEFAULT_IDLE_MS = 5 * 60_000;
@@ -47,6 +49,27 @@ export function isBinaryGone(err: unknown): boolean {
   return err instanceof Error && /fork\/exec [^\n]*: no such file or directory/.test(err.message);
 }
 
+/**
+ * trine 拉起的 agy 不自更新（实测 1.5.22：只认 `true`，`1` 无效）：交互模式（配额探测）启动时会在后台
+ * 替换可执行文件，弄坏正在跑的 `agy acp`。更新统一走 trine 的 `agy update`（之后会主动换进程）
+ */
+export function agyEnv(extra: Record<string, string> = {}): Record<string, string | undefined> {
+  return { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true', ...extra };
+}
+
+/** 可执行文件的指纹（设备、inode、大小、修改时间）：变了说明被替换过；读不到是 undefined */
+export function fileStamp(path: string): string | undefined {
+  try {
+    const st = statSync(path);
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 会让 agy 主进程起新 worker 的方法：发之前先看可执行文件换没换 */
+const WORKER_METHODS = new Set(['session/new', 'session/resume', 'session/load']);
+
 export interface AcpCallOptions {
   /** 超时（毫秒）；null = 不设（session/prompt） */
   timeoutMs?: number | null;
@@ -74,6 +97,8 @@ export interface AcpClientOptions {
   ) => boolean;
   /** 进程退出（不含空闲退出和 dispose）：进程里加载的会话都没了 */
   onExit?: () => void;
+  /** agy 可执行文件的指纹（见 fileStamp）：和拉起时不同就把进程标成旧版 */
+  binaryStamp?: () => string | undefined;
 }
 
 interface PendingCall {
@@ -95,7 +120,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export function spawnGeminiAcp(bin: string, extra: readonly string[] = []): SpawnAcp {
   return (handlers) => {
-    const proc = Bun.spawn([bin, 'acp', '--process-per-session', ...extra], { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' });
+    const proc = Bun.spawn([bin, 'acp', '--process-per-session', ...extra], {
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'ignore',
+      env: agyEnv(),
+    });
     void (async () => {
       const decoder = new TextDecoder();
       let buffer = '';
@@ -144,6 +174,8 @@ export class AcpClient {
   #disposed = false;
   /** 进程跑的是被换掉的旧版（agy 已更新）：没有请求在途时换新进程 */
   #stale = false;
+  /** 拉起当前进程时可执行文件的指纹 */
+  #spawnStamp: string | undefined;
 
   constructor(options: AcpClientOptions) {
     this.#options = options;
@@ -165,6 +197,12 @@ export class AcpClient {
 
   async call(method: string, params: unknown, options: AcpCallOptions = {}): Promise<unknown> {
     if (this.#disposed) throw new AcpError('Gemini ACP 客户端已关闭');
+    // 要起新 worker 而 agy 已被替换：旧进程必然起不来，没有请求在途就先换新进程
+    if (WORKER_METHODS.has(method) && this.#binaryChanged()) {
+      if (!this.#stale) this.#options.log?.('[gemini] agy 可执行文件已更新，换新进程');
+      this.#stale = true;
+      this.retireStale();
+    }
     this.#inFlight += 1;
     this.#clearIdle();
     try {
@@ -260,7 +298,14 @@ export class AcpClient {
     return ready;
   }
 
+  #binaryChanged(): boolean {
+    if (this.#transport === undefined || this.#options.binaryStamp === undefined) return false;
+    const now = this.#options.binaryStamp();
+    return now !== undefined && this.#spawnStamp !== undefined && now !== this.#spawnStamp;
+  }
+
   async #start(): Promise<void> {
+    this.#spawnStamp = this.#options.binaryStamp?.();
     const transport = this.#options.spawn({
       onLine: (line) => {
         if (this.#transport === transport) this.#onLine(line);

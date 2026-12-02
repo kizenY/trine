@@ -95,7 +95,9 @@ import type {
 //   主仓缺失的路径回退到活跃 worktree，已删除的嵌套 worktree 路径回退到主仓；协议不变
 // - 0.32.4 起 Gemini 识别 agy 自更新后旧进程起不了 worker（fork/exec …agy.<n>.old），无请求在途时换新进程，
 //   这一轮自动重发；agy update 后加载着的空闲会话也换新进程；协议不变
-export const AGENT_VERSION = '0.32.4';
+// - 0.32.5 起 trine 拉起的 agy 带 AGY_CLI_DISABLE_AUTO_UPDATE=true（配额探测的交互模式会触发自更新），
+//   更新只走 agy update；可执行文件指纹变了就在起 worker 前换新进程；协议不变
+export const AGENT_VERSION = '0.32.5';
 
 export function buildMachineInfo(input: {
   name: string;

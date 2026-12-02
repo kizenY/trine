@@ -493,6 +493,8 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       throw new Error('会话已关闭');
     }
     this.#loadedIn = target;
+    // 续接前换过进程（agy 已更新）会把先登记的持有清掉：补登（同一进程时无操作）
+    this.#client.setLoaded(this.sessionId, target);
     this.#client.noteSessionResponse?.(response);
     const modes = isRecord(response) ? response['modes'] : undefined;
     const current = isRecord(modes) ? str(modes['currentModeId']) : undefined;

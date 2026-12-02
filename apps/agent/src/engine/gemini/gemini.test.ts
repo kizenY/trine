@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { EventBody } from '../../bridge/types.ts';
+import { agyEnv } from './acp.ts';
 import { GeminiEngine, modelsFrom, sessionToMeta } from './engine.ts';
 import { acpError, FakeAcp, fakeConfigOptions, fakeSessionResponse, type FakeAcpRoute } from './fake-acp.ts';
 import { replayToHistory } from './history.ts';
@@ -400,6 +401,50 @@ describe('GeminiEngine / GeminiSession（agy acp）', () => {
     await waitFor(() => h.events.filter((e) => e.type === 'run.done').length === 2, 'run.done 2');
     expect(h.main.spawnCount).toBe(2);
     expect(h.events.some((e) => e.type === 'error.fatal')).toBe(false);
+  });
+
+  test('可执行文件被替换：起 worker 前先换新进程，不等报错；续接中的会话持有补登', async () => {
+    let stamp = 'v1';
+    const main = new FakeAcp({
+      'session/resume': () => fakeSessionResponse(),
+      'session/prompt': () => ({ stopReason: 'end_turn' }),
+      'session/close': () => ({}),
+    });
+    const events: EventBody[] = [];
+    const engine = new GeminiEngine({
+      spawn: { main: main.spawn, full: new FakeAcp().spawn, reader: new FakeAcp().spawn },
+      clientVersion: 'test',
+      binaryStamp: () => stamp,
+    });
+    const make = (sessionId: string) =>
+      engine.createSession({
+        sessionId,
+        cwd: '/synthetic/project',
+        model: 'default',
+        permissionMode: 'default',
+        engine: 'gemini',
+        engineMode: 'default',
+        resume: true,
+        emit: (body) => events.push(body),
+      });
+    const first = make(SID);
+    first.send('c1', 'one');
+    await waitFor(() => events.filter((e) => e.type === 'run.done').length === 1, 'run.done 1');
+    stamp = 'v2';
+    const second = make('99999999-2222-3333-4444-555555555555');
+    second.send('c2', 'two');
+    await waitFor(() => events.filter((e) => e.type === 'run.done').length === 2, 'run.done 2');
+    expect(main.spawnCount).toBe(2);
+    expect(main.killed).toBe(1);
+    expect(events.some((e) => e.type === 'error.fatal')).toBe(false);
+    // 第一个会话随旧进程卸载，下一条消息在新进程续接
+    first.send('c3', 'three');
+    await waitFor(() => events.filter((e) => e.type === 'run.done').length === 3, 'run.done 3');
+    expect(main.spawnCount).toBe(2);
+    expect(methods(main).filter((m) => m === 'session/resume').length).toBe(3);
+    engine.dispose();
+    // trine 拉起的 agy 一律关掉自更新
+    expect(agyEnv({ X: '1' })).toMatchObject({ AGY_CLI_DISABLE_AUTO_UPDATE: 'true', X: '1' });
   });
 
   test('列表、历史走 reader 进程：load 收集重放再 close，不碰主进程', async () => {

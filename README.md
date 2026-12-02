@@ -147,9 +147,10 @@ the agent runs on your own computer.
   usage. Message times in older history are the session's last update time (agy does not record them).
   Account 5-hour and weekly quota limits are read via agy's `statusLine` setting without sending a prompt,
   and the machine page checks agy's release manifest every 6 hours and can run `agy update` (including
-  the per-engine automatic update switch). If agy updates itself in the background, the agent notices
-  when the old agy process can no longer start sessions, swaps in a fresh process once no turn is running,
-  and retries the affected turn. Rename, delete and rewind are not available for Gemini. If agy is not signed
+  the per-engine automatic update switch). agy processes started by the agent run with
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true`, so agy is updated only through the agent. If agy is replaced anyway
+  (for example by running `agy` in a terminal), the agent starts a fresh agy process before the next
+  session start, or retries a turn that failed because the old process could no longer start sessions. Rename, delete and rewind are not available for Gemini. If agy is not signed
   in, its engine card says so; sign in by running `agy` on the machine, then use "重启 Gemini 进程".
   `TRINE_ENGINES` lists the engines to enable (default `claude,codex,gemini`), `TRINE_GEMINI_BIN`
   chooses the `agy` executable.

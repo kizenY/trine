@@ -136,6 +136,8 @@ export interface GeminiEngineOptions {
   clients?: Partial<Record<GeminiProcessName, GeminiClient>>;
   clientVersion?: string;
   clientOptions?: Pick<AcpClientOptions, 'callTimeoutMs' | 'initTimeoutMs' | 'idleMs' | 'startRetryMs'>;
+  /** agy 可执行文件的指纹（见 acp.ts 的 fileStamp）：变了就在下次起 worker 前换新进程 */
+  binaryStamp?: () => string | undefined;
   /** `agy --version`（app 启动时探测）；没启动过进程前就靠它显示 */
   version?: () => Promise<string | undefined>;
   /** 经 agy statusLine 探测一次账号配额（5h / 1w）；不给 = 不上报配额 */
@@ -198,6 +200,7 @@ export class GeminiEngine implements GeminiSessionClient {
         clientVersion: options.clientVersion ?? '0',
         elicitation: name !== 'reader',
         ...options.clientOptions,
+        ...(options.binaryStamp === undefined ? {} : { binaryStamp: options.binaryStamp }),
         ...(name === 'reader' ? { idleMs: options.clientOptions?.idleMs ?? READER_IDLE_MS } : {}),
         now: this.#now,
         log: this.#log,

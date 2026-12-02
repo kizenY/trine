@@ -12,6 +12,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EngineRateWindow } from '@trine/core';
+import { agyEnv } from './acp.ts';
 
 const PROBE_TIMEOUT_MS = 15_000;
 const POLL_INTERVAL_MS = 150;
@@ -168,7 +169,8 @@ export async function probeAgyQuota(bin: string, options: ProbeQuotaOptions = {}
   try {
     proc = Bun.spawn([bin, '--settings', settings], {
       cwd: dir,
-      env: { ...process.env, TRINE_QUOTA_OUT: outPath },
+      // 交互模式启动会触发 agy 自更新：关掉，更新只走 trine 的 agy update
+      env: agyEnv({ TRINE_QUOTA_OUT: outPath }),
       terminal: {
         cols: 80,
         rows: 24,
