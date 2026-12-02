@@ -311,6 +311,59 @@ describe('工作空间分组', () => {
     expect(onCopyCwd.mock.calls).toEqual([['/w/two']]);
   });
 
+  test('批量归档：组菜单「归档此目录的会话（N）」跳过运行中 / 待批准；全忙时灰显', () => {
+    const onArchiveMany = mock((_t: readonly unknown[], _a: boolean) => {});
+    const busy = {
+      m: {
+        a: meta({ sessionId: 'a', cwd: '/w/one', state: 'running', createdAt: 30 }),
+        b: meta({ sessionId: 'b', cwd: '/w/two', createdAt: 20 }),
+        d: meta({ sessionId: 'd', cwd: '/w/two', state: 'waiting_permission', createdAt: 19 }),
+        e: meta({ sessionId: 'e', cwd: '/w/two', createdAt: 18 }),
+      },
+    };
+    render(busy, { query: { groupBy: 'workspace' }, actions: { onArchive: () => {}, onArchiveMany } });
+    openMenu($$('session-group-menu')[1]!);
+    const item = $('group-menu-archive-all')!;
+    expect(item.textContent).toBe('归档此目录的会话（2）');
+    expect(item.getAttribute('title')).toBe('跳过 1 个运行中 / 待批准的会话');
+    click(item);
+    expect(onArchiveMany.mock.calls).toEqual([
+      [
+        [
+          { machineId: 'm', sessionId: 'b' },
+          { machineId: 'm', sessionId: 'e' },
+        ],
+        true,
+      ],
+    ]);
+    openMenu($$('session-group-menu')[0]!);
+    expect($('group-menu-archive-all')!.textContent).toBe('归档此目录的会话（0）');
+    expect($('group-menu-archive-all')!.dataset['disabled']).toBe('');
+  });
+
+  test('批量归档：归档视图里是「取消归档此目录的会话」；没有 onArchiveMany 不出', () => {
+    const onArchiveMany = mock((_t: readonly unknown[], _a: boolean) => {});
+    const archived = {
+      m: {
+        a: meta({ sessionId: 'a', cwd: '/w/one', archived: true }),
+        b: meta({ sessionId: 'b', cwd: '/w/one', archived: true }),
+      },
+    };
+    render(archived, {
+      at: '/archived',
+      query: { groupBy: 'workspace', archived: true },
+      actions: { onArchive: () => {}, onArchiveMany },
+    });
+    openMenu($$('session-group-menu')[0]!);
+    expect($('group-menu-archive-all')!.textContent).toBe('取消归档此目录的会话（2）');
+    click($('group-menu-archive-all')!);
+    expect(onArchiveMany.mock.calls[0]![1]).toBe(false);
+    act(() => root?.unmount());
+    host?.remove();
+    render(sessions, { query: { groupBy: 'workspace' }, actions: { onArchive: () => {} } });
+    expect($$('session-group-menu')).toHaveLength(0);
+  });
+
   test('扩展：关联的会话在行上显示关联标签（多条时 +n）', () => {
     render({
       m: {

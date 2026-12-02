@@ -63,8 +63,9 @@ the agent runs on your own computer.
 - Keeps reusable prompt snippets on the device: edit and copy them in Settings, and insert one at
   the cursor (or copy it) from the prompt button next to the paperclip. On phones, attachments and
   snippets live behind a `+` button so the input keeps its width.
-- Lists, resumes, renames and archives sessions across paired machines; right-click or
-  multi-select (Ctrl/Cmd/Shift-click) to archive in bulk, and copy a session's working directory.
+- Lists, resumes, renames and archives sessions across paired machines; right-click,
+  multi-select (Ctrl/Cmd/Shift-click) or the directory menu to archive in bulk, and copy a
+  session's working directory.
 - Starts a new session in a directory that does not exist yet: the new-session sheet marks the
   path as new, and "开始会话" first asks you to confirm the directories the agent will create
   (`mkdir -p`, at most 16 levels). It never creates them under key-material directories such as
