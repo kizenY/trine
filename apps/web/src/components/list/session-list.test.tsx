@@ -18,6 +18,7 @@ const { act } = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { createMemoryRouter, RouterProvider } = await import('react-router');
 const { SessionList } = await import('./SessionList.tsx');
+const { store } = await import('@/app/runtime.ts');
 const { DEFAULT_LIST_QUERY, groupKey } = await import('./filtering.ts');
 const { resetCollapsedGroupsForTest, setGroupCollapsed } = await import('./collapsed-groups.ts');
 const { RENAME_INPUT_SOFT_MAX } = await import('./RenameDialog.tsx');
@@ -124,6 +125,8 @@ afterEach(() => {
   host = null;
   router = null;
   document.body.innerHTML = '';
+  // 「已完成」测试会 seed 全局 store 的 doneAt，别漏到别的用例
+  store.setState({ doneAt: {} });
 });
 
 describe('行「⋯」菜单（回调壳）', () => {
@@ -436,6 +439,22 @@ describe('工作空间分组', () => {
     expect(pill('e')?.textContent).toBe('出错');
     expect(pill('c')?.textContent).toBe('空闲');
     expect(pill('c')?.dataset['bg']).toBeUndefined();
+  });
+
+  test('会话行：「已完成」与后台任务并存时后台 N 优先，后台清零后回到「已完成」', () => {
+    store.setState({ doneAt: { 'm/a': Date.now(), 'm/b': Date.now() } });
+    render({
+      m: {
+        a: meta({ sessionId: 'a', state: 'idle', bgRunning: 1 }),
+        b: meta({ sessionId: 'b', state: 'idle' }),
+      },
+    });
+    const pill = (sid: string) =>
+      $$('session-row').find((r) => r.dataset['sessionId'] === sid)?.querySelector<HTMLElement>('[data-testid="state-pill"]');
+    expect(pill('a')?.textContent).toBe('后台 1');
+    expect(pill('a')?.dataset['bg']).toBe('true');
+    expect(pill('b')?.textContent).toBe('已完成');
+    expect(pill('b')?.dataset['state']).toBe('done');
   });
 
   test('会话行：空闲且有子进程 → 「驻留」；运行中 / 有后台提示 / 无子进程不显示', () => {
