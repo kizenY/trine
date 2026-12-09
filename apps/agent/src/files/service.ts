@@ -160,8 +160,7 @@ export class FileService {
   }
 
   async list(cwd: string | undefined, input: string | undefined): Promise<ListResult> {
-    const roots = await this.#access.roots(cwd);
-    const target = await this.#access.resolve(input, roots);
+    const { roots, target } = await this.#access.resolveForSession(cwd, input, 'dir');
     const st = await stat(target.real).catch(ioError);
     if (!st.isDirectory()) throw new FileAccessError('not_dir', '不是目录');
     const dirents = await readdir(target.real, { withFileTypes: true }).catch(ioError);
@@ -205,8 +204,7 @@ export class FileService {
   async read(cwd: string | undefined, input: string): Promise<FsFile> {
     const blobs = this.#blobs();
     if (blobs === undefined) throw new FileAccessError('unavailable', 'agent 还没连上 relay');
-    const roots = await this.#access.roots(cwd);
-    const target = await this.#access.resolve(input, roots);
+    const { target } = await this.#access.resolveForSession(cwd, input, 'file');
     // O_NONBLOCK：范围内的命名管道没有写端时，阻塞式 open 会一直挂着（到不了下面的类型检查）；
     // O_NOFOLLOW：末段在检查之后被换成符号链接 → ELOOP
     const handle = await open(target.real, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW).catch(ioError);

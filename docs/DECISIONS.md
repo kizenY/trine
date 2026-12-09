@@ -219,8 +219,10 @@ Gemini 作为第三个引擎接入（agent 0.32.0），走 Antigravity CLI 的 `
 Gemini CLI 已被 agy 取代，不再适配。交互框架沿用 D20，没有新增协议字段；router 的引擎分派从按 Codex 写死改成一张「引擎 id → 引擎、
 默认模型、模式校验」的表，manager 仍只认一个外部会话目录，由 app 把 Codex、Gemini 的目录合起来。
 
-**集成。** agy 的 ACP 能力齐全（1.5.18 实测）：`session/new`、`resume`（不重放）、`load`（应答前重放完历史）、`list`、`close`、`cancel`，
-`set_mode`、`set_config_option`（模型、思考强度），审批走 `session/request_permission`，用量、标题、配置变化都经 `session/update` 推来。
+**集成。** agy 的 ACP 能力齐全（1.5.18 / 1.5.20 实测）：`session/new`、`resume`（不重放）、`load`（应答前重放完历史）、`list`、`close`、`cancel`，
+`set_mode`、`set_config_option`（模型、思考强度），审批走 `session/request_permission`，交互提问（`ask_question`）在活跃进程声明
+`clientCapabilities.elicitation = { form: {} }` 后走 `elicitation/create`（包括 `--dangerously-skip-permissions` 进程；由 agent 转成
+trine 的 `AskUserQuestion` 提问卡并把答案编码回 `q<n>` / `q<n>_other`），用量、标题、配置变化都经 `session/update` 推来。
 D20 不用 ACP 是因为 Claude 会退化；agy 本来就只有这一种结构化接口，没有这个顾虑。
 
 **进程。** 三个 agy 进程，惰性启动、空闲退出，都带 `--process-per-session`：agy 进程会缓存会话，同一进程 close 再 load 读到的仍是旧内容，
@@ -241,7 +243,7 @@ agent 自己分段：工具调用前后各算一条回复，思考只显示「�
 **权限。** 新会话默认「完全访问」，与 Claude、Codex 的默认一致，可在设置里改。明确给了不认识的模式就拒绝，不悄悄放宽；模式切换失败时
 回到 agy 确认在用的模式，下一轮因此切不上时不发这一轮。续接终端里开的会话时不改它的模式，如实回报。
 
-**限额与更新。** `agy acp` 本身没有账号级限额和版本检查接口，但 agy 公开了 `--settings` + `statusLine`（官方 JSON 带 `quota`，不发消息、不落盘空会话）与 `agy update` 以及官方安装脚本用的平台发布清单。agent 在启动、轮末（节流）与手动刷新用量时经临时 PTY 探测一次 `statusLine` 拿到 5h / 1w 配额；版本检查、手动 `agy update` 与自动更新开关沿用 Codex 同一套机制。
+**限额与更新。** `agy acp` 本身没有账号级限额和版本检查接口，但 agy 公开了 `--settings` + `statusLine`（官方 JSON 带 `quota`，不发消息、不落盘空会话）与 `agy update` 以及官方安装脚本用的平台发布清单。agent 在启动、轮末（节流）与手动刷新用量时经临时 PTY 探测一次 `statusLine` 拿到 5h / 1w 配额；版本检查、手动 `agy update` 与自动更新开关沿用 Codex 同一套机制。agy 还会绕开 trine 自更新（旧文件改名为 `agy.<n>.old` 后删除），已在跑的 `agy acp` 主进程此后每次起 worker 都 `fork/exec` 失败；agent 识别这一错误，把进程标成旧版，没有请求在途时换新进程（加载着的空闲会话按进程退出处理，下一条消息自动续接），出错的一轮在能立即换进程时自动重发一次。`agy update` 后同样处理。为了从源头避免：agent 拉起的 agy（`agy acp` 与配额探测）都带 `AGY_CLI_DISABLE_AUTO_UPDATE=true`（实测只认 `true`；自更新由交互模式启动触发，配额探测正是交互模式），更新只走 trine 的 `agy update`；终端里的 agy 仍可能自更新，所以起 worker 的请求（session/new、resume、load）发出前比对可执行文件指纹（设备、inode、大小、修改时间），变了就先换新进程。
 
 **不做（首版）。** 改名、删除（agy 没有接口）、回退（`agy acp` 未暴露回退 RPC 且重放无消息/轮次 id）、压缩按钮、子 agent 卡。登录不代管：认证失败时引擎卡显示原因，
 在机器上运行 `agy` 登录后用「重启 Gemini 进程」重新读取。

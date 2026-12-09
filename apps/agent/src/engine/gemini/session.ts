@@ -13,6 +13,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { BgTask, ContextUsage, PermissionMode, PermissionOption, SessionState } from '@trine/core';
+import { waitingForTool } from '@trine/core/permission';
 import type { PreparedInput } from '../../bridge/attachments.ts';
 import { Heartbeat } from '../../bridge/heartbeat.ts';
 import type { PendingPermissionSnapshot, PermissionVerdict } from '../../bridge/permission.ts';
@@ -21,7 +22,8 @@ import type { SessionRuntimeMeta, StopBgTaskResult } from '../../bridge/session.
 import { toSingleLine } from '../../bridge/summarize.ts';
 import type { EventBody } from '../../bridge/types.ts';
 import type { EngineSession } from '../types.ts';
-import { AcpError, type AcpCallOptions } from './acp.ts';
+import { AcpError, isBinaryGone, type AcpCallOptions } from './acp.ts';
+import { encodeQuestionAnswers, parseQuestionElicitation, type ParsedQuestionElicitation } from './elicitation.ts';
 import { toolResult } from './history.ts';
 import { GEMINI_DEFAULT_MODEL } from './ids.ts';
 import { acpModeOf, isGeminiMode, legacyFromMode, modeFromLegacy, processOf, type GeminiModeId, type GeminiProcess } from './modes.ts';
@@ -45,6 +47,8 @@ export interface GeminiSessionClient {
   detach(sessionId: string, session: GeminiSessionEvents): boolean;
   /** 会话现在加载在哪个进程（undefined = 没加载）：引擎据此持有 / 放开进程，进程空闲才退出 */
   setLoaded(sessionId: string, where: GeminiProcess | undefined): void;
+  /** 进程跑的是已被替换的旧版 agy：没有请求在途就换新进程（同步触发 onExit），返回是否换了 */
+  retireStale?(where: GeminiProcess): boolean;
   /** session/new、session/resume 的应答：引擎记下模型目录 */
   noteSessionResponse?(response: unknown): void;
   /** 认证类失败：引擎把自己标成不可用 */
@@ -96,17 +100,28 @@ const OPTION_LABELS: Record<string, string> = {
   deny: '拒绝',
 };
 
-interface PendingApproval {
+interface PendingBase {
   requestId: string;
   rpcId: unknown;
   toolName: string;
   input: Record<string, unknown>;
   requestedAt: number;
+  reply: (result: unknown) => void;
+}
+
+interface PendingPermissionApproval extends PendingBase {
+  kind: 'permission';
   options: PermissionOption[];
   /** 拒绝时回的 agy optionId；没有就回 cancelled */
   reject: string | undefined;
-  reply: (result: unknown) => void;
 }
+
+interface PendingElicitationApproval extends PendingBase {
+  kind: 'elicitation';
+  elicitation: ParsedQuestionElicitation;
+}
+
+type PendingApproval = PendingPermissionApproval | PendingElicitationApproval;
 
 export function errorKindOf(err: unknown): ErrorKind {
   const code = err instanceof AcpError ? err.code : undefined;
@@ -197,7 +212,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
         toolName: p.toolName,
         input: p.input,
         requestedAt: p.requestedAt,
-        options: p.options,
+        ...(p.kind === 'permission' ? { options: p.options } : {}),
       })),
   };
 
@@ -225,6 +240,8 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   #lastActivityAt: number;
   #running = false;
   #stopping = false;
+  /** 正在为本会话换掉旧版进程：随之而来的 onExit 不算这一轮失败 */
+  #recovering = false;
   #closed = false;
   /** 这一轮的 session/prompt 已发出：之前到的更新不属于这一轮 */
   #promptSent = false;
@@ -306,6 +323,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     const mode = this.#mode ?? this.#reportedMode;
     const model = this.#model === GEMINI_DEFAULT_MODEL ? (this.#reportedModel ?? this.#model) : this.#model;
     const effort = this.#effort ?? this.#reportedEffort;
+    const firstPending = this.#pending.values().next().value;
     return {
       sessionId: this.sessionId,
       state: this.#state,
@@ -316,7 +334,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       permissionMode: this.#legacyMode,
       ...(mode === undefined ? {} : { engineMode: mode }),
       ...(effort === undefined ? {} : { effort }),
-      ...(this.#state === 'waiting_permission' && this.#pending.size > 0 ? { waitingFor: 'permission' as const } : {}),
+      ...(this.#state === 'waiting_permission' && firstPending !== undefined ? { waitingFor: waitingForTool(firstPending.toolName) } : {}),
       ...(this.#context === undefined ? {} : { context: this.#context }),
       ...(this.#firstPrompt === undefined ? {} : { firstPrompt: this.#firstPrompt }),
     };
@@ -378,36 +396,60 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#heartbeat.start();
     const generation = this.#generation;
     const stale = (): boolean => generation !== this.#generation || this.#closed;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.#ensureLoaded();
+        if (stale()) return;
+        const refused = await this.#applySettings();
+        if (stale()) return;
+        if (refused !== undefined) {
+          // 没切成的模式可能更严：不能按用户以为的权限跑这一轮
+          this.#failTurn('config', refused);
+          return;
+        }
+        if (this.#stopping) {
+          this.#finish('cancelled');
+          return;
+        }
+        const where = this.#loadedIn!;
+        this.#promptSent = true;
+        const result = await this.#client.call(
+          where,
+          'session/prompt',
+          { sessionId: this.sessionId, prompt: toPrompt(next.text, next.content) },
+          { timeoutMs: null },
+        );
+        if (stale()) return;
+        this.#finish(isRecord(result) ? str(result['stopReason']) : undefined);
+        return;
+      } catch (err) {
+        if (stale()) return;
+        // agy 已自更新、主进程起不了 worker：这一轮还没开始跑，换新进程后自动重来一次
+        if (attempt === 0 && isBinaryGone(err) && !this.#stopping && this.#retireStale()) {
+          this.#log(`[gemini] 会话 ${this.sessionId}：agy 已更新，换新进程后重发这一轮`);
+          this.#promptSent = false;
+          continue;
+        }
+        const kind = errorKindOf(err);
+        const raw = err instanceof Error ? err.message : String(err);
+        const message = isBinaryGone(err)
+          ? `agy 已在后台更新，旧进程起不了新会话；其他会话这一轮结束后会自动换新进程，届时重发即可（${raw}）`
+          : raw;
+        if (kind === 'auth') this.#client.noteFailure?.(message, kind);
+        this.#failTurn(kind, message);
+        return;
+      }
+    }
+  }
+
+  /** 换掉旧版 agy 进程：本会话随之卸载（不算这一轮失败），下次 ensureLoaded 在新进程续接 */
+  #retireStale(): boolean {
+    const where = this.#loadedIn ?? processOf(this.#mode ?? this.#reportedMode);
+    this.#recovering = true;
     try {
-      await this.#ensureLoaded();
-      if (stale()) return;
-      const refused = await this.#applySettings();
-      if (stale()) return;
-      if (refused !== undefined) {
-        // 没切成的模式可能更严：不能按用户以为的权限跑这一轮
-        this.#failTurn('config', refused);
-        return;
-      }
-      if (this.#stopping) {
-        this.#finish('cancelled');
-        return;
-      }
-      const where = this.#loadedIn!;
-      this.#promptSent = true;
-      const result = await this.#client.call(
-        where,
-        'session/prompt',
-        { sessionId: this.sessionId, prompt: toPrompt(next.text, next.content) },
-        { timeoutMs: null },
-      );
-      if (stale()) return;
-      this.#finish(isRecord(result) ? str(result['stopReason']) : undefined);
-    } catch (err) {
-      if (stale()) return;
-      const kind = errorKindOf(err);
-      const message = err instanceof Error ? err.message : String(err);
-      if (kind === 'auth') this.#client.noteFailure?.(message, kind);
-      this.#failTurn(kind, message);
+      return this.#client.retireStale?.(where) ?? false;
+    } finally {
+      this.#recovering = false;
     }
   }
 
@@ -451,6 +493,8 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       throw new Error('会话已关闭');
     }
     this.#loadedIn = target;
+    // 续接前换过进程（agy 已更新）会把先登记的持有清掉：补登（同一进程时无操作）
+    this.#client.setLoaded(this.sessionId, target);
     this.#client.noteSessionResponse?.(response);
     const modes = isRecord(response) ? response['modes'] : undefined;
     const current = isRecord(modes) ? str(modes['currentModeId']) : undefined;
@@ -706,7 +750,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#continueOrIdle();
   }
 
-  /** 这一轮结束的共同收尾：没跑完的工具卡收口，挂起的审批作废 */
+  /** 这一轮结束的共同收尾：没跑完的工具卡收口，挂起的审批/提问作废 */
   #endTurn(): void {
     this.#heartbeat.stop();
     for (const id of this.#inFlightTools.keys()) {
@@ -714,7 +758,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     }
     this.#inFlightTools.clear();
     for (const pending of [...this.#pending.values()]) {
-      pending.reply({ outcome: { outcome: 'cancelled' } });
+      this.#replyCancelled(pending);
       this.#invalidate(pending, '这一轮已结束');
     }
     this.#running = false;
@@ -724,6 +768,10 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#touch();
   }
 
+  #replyCancelled(pending: PendingApproval): void {
+    pending.reply(pending.kind === 'elicitation' ? { action: 'cancel' } : { outcome: { outcome: 'cancelled' } });
+  }
+
   #continueOrIdle(): void {
     if (this.#closed) return;
     if (this.#queue.length > 0) void this.#runNext();
@@ -731,10 +779,12 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   }
 
   onServerRequest(id: unknown, method: string, params: Rec, reply: (result: unknown) => void): boolean {
-    if (this.#closed || method !== 'session/request_permission') return false;
+    if (this.#closed) return false;
+    if (method !== 'session/request_permission' && method !== 'elicitation/create') return false;
     for (const pending of this.#pending.values()) {
       if (JSON.stringify(pending.rpcId) === JSON.stringify(id)) return true;
     }
+    if (method === 'elicitation/create') return this.#onElicitationRequest(id, params, reply);
     const toolCall = isRecord(params['toolCall']) ? params['toolCall'] : {};
     const { options, reject } = optionsFrom(params['options']);
     if (!this.#running || this.#stopping) {
@@ -745,10 +795,39 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     const { toolName, input } = this.#approvalCard(toolCall);
     const requestId = `gemini-${randomUUID()}`;
     const requestedAt = this.#now();
-    this.#pending.set(requestId, { requestId, rpcId: id, toolName, input, requestedAt, options, reject, reply });
+    this.#pending.set(requestId, { kind: 'permission', requestId, rpcId: id, toolName, input, requestedAt, options, reject, reply });
     this.#permissionCount += 1;
     this.#heartbeat.setPhase('wait');
     this.#emit({ type: 'permission.request', requestId, toolName, input, requestedAt, options });
+    this.#setState('waiting_permission');
+    this.#onMeta?.(this.meta());
+    return true;
+  }
+
+  /** agy `ask_question` 经 ACP `elicitation/create` 发来的交互提问，转成 trine 的 AskUserQuestion 提问卡 */
+  #onElicitationRequest(id: unknown, params: Rec, reply: (result: unknown) => void): boolean {
+    if (!this.#running || this.#stopping) {
+      reply({ action: 'cancel' });
+      return true;
+    }
+    const parsed = parseQuestionElicitation(params);
+    if (parsed === null) return false;
+    const requestId = `gemini-${randomUUID()}`;
+    const requestedAt = this.#now();
+    const toolName = 'AskUserQuestion';
+    this.#pending.set(requestId, {
+      kind: 'elicitation',
+      requestId,
+      rpcId: id,
+      toolName,
+      input: parsed.input,
+      requestedAt,
+      elicitation: parsed,
+      reply,
+    });
+    this.#permissionCount += 1;
+    this.#heartbeat.setPhase('wait');
+    this.#emit({ type: 'permission.request', requestId, toolName, input: parsed.input, requestedAt });
     this.#setState('waiting_permission');
     this.#onMeta?.(this.meta());
     return true;
@@ -805,6 +884,33 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     const pending = this.#pending.get(verdict.requestId);
     if (pending === undefined) return false;
     this.#pending.delete(verdict.requestId);
+    if (pending.kind === 'elicitation') {
+      if (verdict.verdict === 'allow') {
+        const content = encodeQuestionAnswers(pending.elicitation, verdict.updatedInput);
+        if (content !== null) {
+          pending.reply({ action: 'accept', content });
+          this.#emit({
+            type: 'permission.resolved',
+            requestId: verdict.requestId,
+            verdict: 'allow',
+            updatedInput: verdict.updatedInput,
+            ...(verdict.resolvedBy === undefined ? {} : { resolvedBy: verdict.resolvedBy }),
+          });
+          this.#afterPendingChanged();
+          return true;
+        }
+        this.#emit({ type: 'error.transient', attempt: 1, reason: '提问回答格式不完整，已按跳过处理' });
+      }
+      pending.reply({ action: 'decline' });
+      this.#emit({
+        type: 'permission.resolved',
+        requestId: verdict.requestId,
+        verdict: 'deny',
+        ...(verdict.resolvedBy === undefined ? {} : { resolvedBy: verdict.resolvedBy }),
+      });
+      this.#afterPendingChanged();
+      return true;
+    }
     // agy 不能改参数后执行：旧版网页发来「改了参数的批准」按拒绝处理
     const edited = verdict.verdict === 'allow' && verdict.updatedInput !== undefined;
     if (edited) this.#emit({ type: 'error.transient', attempt: 1, reason: 'agy 不支持改参数后批准，已拒绝这次请求' });
@@ -836,7 +942,11 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   }
 
   #afterPendingChanged(): void {
-    if (this.#pending.size > 0 || this.#state !== 'waiting_permission') return;
+    if (this.#pending.size > 0) {
+      if (this.#state === 'waiting_permission') this.#onMeta?.(this.meta());
+      return;
+    }
+    if (this.#state !== 'waiting_permission') return;
     if (!this.#running) {
       this.#setState('idle');
       return;
@@ -851,18 +961,19 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       this.#attachments.delete(dropped.clientMsgId);
       this.#emit({ type: 'input.cancelled', clientMsgId: dropped.clientMsgId, reason: 'stopped' });
     }
-    // ACP 要求：取消时挂着的审批一律回 cancelled
-    for (const pending of [...this.#pending.values()]) {
-      pending.reply({ outcome: { outcome: 'cancelled' } });
+    const cancelled = [...this.#pending.values()];
+    for (const pending of cancelled) {
       this.#invalidate(pending, '用户停止了当前任务');
     }
     if (!this.#running) {
+      for (const pending of cancelled) this.#replyCancelled(pending);
       this.#setState('stopped');
       return;
     }
     this.#stopping = true;
-    // 还没发 prompt（加载中）：#runNext 看到 #stopping 会直接收尾
+    // 先发 session/cancel 再解除挂起的审批/提问，避免 agy 在收到取消前按「跳过提问」继续跑模型
     if (this.#promptSent && this.#loadedIn !== undefined) this.#client.notify(this.#loadedIn, 'session/cancel', { sessionId: this.sessionId });
+    for (const pending of cancelled) this.#replyCancelled(pending);
   }
 
   async setPermissionMode(mode: PermissionMode, engineMode?: string): Promise<void> {
@@ -935,7 +1046,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     if (this.#model !== GEMINI_DEFAULT_MODEL) this.#modelDirty = true;
     if (this.#effort !== undefined) this.#effortDirty = true;
     for (const pending of [...this.#pending.values()]) this.#invalidate(pending, 'agy 进程已退出，这个请求已失效');
-    if (this.#running) this.#failTurn('other', 'agy 进程意外退出，发消息可继续');
+    if (this.#running && !this.#recovering) this.#failTurn('other', 'agy 进程意外退出，发消息可继续');
     else this.#onMeta?.(this.meta());
   }
 
@@ -946,12 +1057,13 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     for (const dropped of this.#queue.clear()) {
       this.#emit({ type: 'input.cancelled', clientMsgId: dropped.clientMsgId, reason: 'closed' });
     }
-    for (const pending of [...this.#pending.values()]) {
-      pending.reply({ outcome: { outcome: 'cancelled' } });
+    const cancelled = [...this.#pending.values()];
+    for (const pending of cancelled) {
       this.#invalidate(pending, '会话已关闭');
     }
     const where = this.#loadedIn;
     if (this.#running && this.#promptSent && where !== undefined) this.#client.notify(where, 'session/cancel', { sessionId: this.sessionId });
+    for (const pending of cancelled) this.#replyCancelled(pending);
     this.#generation += 1;
     this.#running = false;
     // 已被新实例接管就不能关：会话正归新实例用

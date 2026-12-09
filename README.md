@@ -32,10 +32,12 @@ the agent runs on your own computer.
   Attachments are encrypted in the browser and relayed as ciphertext; small images go to
   Claude inline, other files are saved on the agent's machine and handed over by path.
 - Views files on the agent machine without SSH: preview buttons on Read/Write/Edit tool cards,
-  clickable paths in messages, and "浏览文件" in the session menu to browse the session's
-  working directory. Markdown is rendered (relative links open the linked file), text and code
-  are highlighted, PDFs open in the browser's viewer, images are shown, anything else can be
-  downloaded. Read-only; limited to the session directory plus the machine's trusted
+  clickable paths (including local `file://` links) in messages, and "浏览文件" in the session menu
+  to browse the session's working directory. Markdown is rendered (relative links open the linked
+  file), text and code are highlighted, PDFs open in the browser's viewer, images are shown,
+  anything else can be downloaded. Read-only; limited to the session directory (plus its verified
+  linked git worktrees when the repo root is in scope, with automatic fallback when a file exists
+  only in a worktree or after a nested worktree has been removed) and the machine's trusted
   directories, and key material such as `.env` and private keys is always refused. The browser
   can go up past the session directory: a directory outside the scope shows what trusting it
   means and offers to trust it, and a "位置" menu jumps to the session directory, a bookmark or any
@@ -61,8 +63,9 @@ the agent runs on your own computer.
 - Keeps reusable prompt snippets on the device: edit and copy them in Settings, and insert one at
   the cursor (or copy it) from the prompt button next to the paperclip. On phones, attachments and
   snippets live behind a `+` button so the input keeps its width.
-- Lists, resumes, renames and archives sessions across paired machines; right-click or
-  multi-select (Ctrl/Cmd/Shift-click) to archive in bulk, and copy a session's working directory.
+- Lists, resumes, renames and archives sessions across paired machines; right-click,
+  multi-select (Ctrl/Cmd/Shift-click) or the directory menu to archive in bulk, and copy a
+  session's working directory.
 - Starts a new session in a directory that does not exist yet: the new-session sheet marks the
   path as new, and "开始会话" first asks you to confirm the directories the agent will create
   (`mkdir -p`, at most 16 levels). It never creates them under key-material directories such as
@@ -133,7 +136,8 @@ the agent runs on your own computer.
   while a Codex session is replying or has queued messages; idle sessions resume on the next message.
 - With agent 0.32.0 or later, runs Gemini through the Antigravity CLI (`agy acp`) when the machine
   has a signed-in `agy`: start and continue sessions (including ones from the `agy` terminal UI),
-  streaming, approvals, stop, queued messages, images and files. The new-session sheet and session
+  streaming, approvals, interactive questions (`ask_question` via ACP form elicitation, including in
+  完全访问), stop, queued messages, images and files. The new-session sheet and session
   settings offer agy's models (Gemini, and the other models agy offers) with their thinking levels, and
   the permission modes 计划 / 询问 / 自动改文件 / 自动 / 完全访问. New Gemini sessions default to
   完全访问; change it in Settings. 完全访问 has no ACP mode, so those sessions run in a separate agy
@@ -143,7 +147,10 @@ the agent runs on your own computer.
   usage. Message times in older history are the session's last update time (agy does not record them).
   Account 5-hour and weekly quota limits are read via agy's `statusLine` setting without sending a prompt,
   and the machine page checks agy's release manifest every 6 hours and can run `agy update` (including
-  the per-engine automatic update switch). Rename, delete and rewind are not available for Gemini. If agy is not signed
+  the per-engine automatic update switch). agy processes started by the agent run with
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true`, so agy is updated only through the agent. If agy is replaced anyway
+  (for example by running `agy` in a terminal), the agent starts a fresh agy process before the next
+  session start, or retries a turn that failed because the old process could no longer start sessions. Rename, delete and rewind are not available for Gemini. If agy is not signed
   in, its engine card says so; sign in by running `agy` on the machine, then use "重启 Gemini 进程".
   `TRINE_ENGINES` lists the engines to enable (default `claude,codex,gemini`), `TRINE_GEMINI_BIN`
   chooses the `agy` executable.

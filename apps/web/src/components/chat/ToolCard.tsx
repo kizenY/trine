@@ -73,6 +73,7 @@ const TOOL_ICON: Record<string, string> = {
   TaskUpdate: '🗒️',
   TaskList: '🗒️',
   TaskGet: '🗒️',
+  AskUserQuestion: '❓',
 };
 
 function toolIcon(name: string): string {

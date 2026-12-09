@@ -11,7 +11,7 @@ import type { PushEvent, PushMessage } from './types.ts';
 /** 事件类型 → 固定文案。穷举 PushHint，新增事件类型时这里会编译报错 */
 const HINT_TEXT: Record<PushHint, string> = {
   permission_pending: '等待权限确认',
-  question_pending: 'Claude 在提问',
+  question_pending: '等待回答',
   plan_pending: '等待批准计划',
   run_done: '任务完成',
   run_error: '任务出错',

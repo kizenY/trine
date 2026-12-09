@@ -122,8 +122,11 @@ export function Timeline({
   recordsHideOlder = false,
   bgTasks,
   bgStale = false,
+  engineName,
 }: {
   entries: TimelineEntry[];
+  /** 会话引擎短名（给提问卡头部用，如 Claude / Gemini）；primitive，不打穿 memo */
+  engineName?: string | undefined;
   /** 后台任务快照：子 agent 卡据此显示「后台运行中 · 计时」（toolUseId 关联） */
   bgTasks?: readonly BgTask[] | undefined;
   /** 快照已陈旧（reducer `bgTasksStale`）：运行中按状态未知 */
@@ -272,6 +275,7 @@ export function Timeline({
                 entry={entry}
                 deviceId={deviceId}
                 planOptions={planOptions}
+                engineName={engineName}
                 // 每秒的 tick 只喂给**真的按秒走字**的两种条目（评审 m4）：
                 // pending 的权限卡（「已等待 N 秒」）与撤回中的用户消息。
                 // 其余条目拿到的是常量 0，`memo` 得以把它们挡在重渲染之外
@@ -343,6 +347,7 @@ const Entry = memo(function Entry({
   handlers,
   onEntryRender,
   planOptions,
+  engineName,
   subagentSource,
   onLoadChildren,
   historyUnknown,
@@ -356,6 +361,7 @@ const Entry = memo(function Entry({
   bgStale: boolean;
   deviceId: string | null;
   planOptions: boolean;
+  engineName: string | undefined;
   /** 子 agent 发起的权限类卡片的来源（见 subagentSourceOf）；primitive，不打穿 memo */
   subagentSource: string | undefined;
   /** 子 agent 过程回看；引用来自 memo 过的 handlers，稳定 */
@@ -421,6 +427,7 @@ const Entry = memo(function Entry({
             now={now}
             onRespond={(decision) => handlers.onRespondPermission(entry.id, decision)}
             subagentSource={subagentSource}
+            engineName={engineName}
           />
         );
       }

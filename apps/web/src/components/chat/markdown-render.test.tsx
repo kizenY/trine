@@ -155,6 +155,39 @@ describe('Markdown 文件链接（FileLinksContext）：路径可点，外连拦
     expect(html).toContain('data-path="/w/repo/docs/img/arch.png"');
   });
 
+  test('本机 file:// 链接转为站内文件按钮（不被标成 [blocked]）；远程主机与 restricted 仍拦截', () => {
+    const chat = renderLinked(
+      '见 [overview.md](file:///w/repo/docs/overview.md)、[ADR 0004](file:///w/repo/docs/ADR%200004.md#L10-L20)、[安装](file:///w/repo/docs/guide.md#%E5%AE%89%E8%A3%85)、[Makefile](file:///w/repo/Makefile)、[src](file://localhost/w/repo/src/)',
+    );
+    expect(chat).not.toContain('[blocked]');
+    expect(chat).toContain('data-path="/w/repo/docs/overview.md"');
+    expect(chat).toContain('data-path="/w/repo/docs/ADR 0004.md"');
+    // 行号锚点 #L10-L20 不作为标题锚点传递；中文标题锚点保留
+    expect(chat).not.toContain('data-fragment="L10-L20"');
+    expect(chat).toContain('data-path="/w/repo/docs/guide.md" data-fragment="安装"');
+    expect(chat).toContain('data-path="/w/repo/Makefile"');
+    expect(chat).toContain('data-path="/w/repo/src/"');
+
+    // 文件预览模式同样支持 file:// 链接与图片
+    const doc = renderLinked('[a](file:///w/repo/a.md) ![图](file:///w/repo/img.png)', '/w/repo/docs/x.md');
+    expect(doc).not.toContain('[blocked]');
+    expect(doc).toContain('data-path="/w/repo/a.md"');
+    expect(doc).toContain('data-testid="file-doc-image" data-path="/w/repo/img.png"');
+
+    // 远程主机 file:// 与 // 协议相对路径仍拦截
+    const remote = renderLinked('[bad](file://evil.example/etc/passwd) [bad2](file:////evil.example/a.md)');
+    expect(remote).not.toContain('file-link');
+    expect(remote).toContain('[blocked]');
+
+    // restricted（扩展详情）模式不接管 file://
+    const restricted = renderToStaticMarkup(
+      <FileLinksContext.Provider value={links}>
+        <Markdown text="[x](file:///w/repo/a.md)" streaming={false} restricted />
+      </FileLinksContext.Provider>,
+    );
+    expect(restricted).not.toContain('file-link');
+  });
+
   test('没有 provider：不出现文件链接', () => {
     expect(render('`docs/plan.md` [x](docs/a.md)')).not.toContain('file-link');
   });

@@ -49,6 +49,7 @@ export function AskQuestionCard({
   now,
   onRespond,
   subagentSource,
+  engineName = 'Claude',
 }: {
   entry: PermissionEntry;
   deviceId: string | null;
@@ -56,6 +57,8 @@ export function AskQuestionCard({
   onRespond: (decision: PermissionDecision) => void;
   /** 子 agent 发起的提问：父 Task 卡的描述（'' = 找不到父卡）；主线程 undefined */
   subagentSource?: string | undefined;
+  /** 会话引擎短名（Claude / Gemini / Codex）；缺省回落 Claude */
+  engineName?: string | undefined;
 }): React.JSX.Element | null {
   const parsed = parseAskQuestionInput(entry.input);
   // 调用方（Timeline）已按 isAskQuestionRequest 分流，这里只是兜底
@@ -68,6 +71,7 @@ export function AskQuestionCard({
       now={now}
       onRespond={onRespond}
       subagentSource={subagentSource}
+      engineName={engineName}
     />
   );
 }
@@ -79,6 +83,7 @@ function AskQuestionCardBody({
   now,
   onRespond,
   subagentSource,
+  engineName,
 }: {
   entry: PermissionEntry;
   input: AskQuestionInput;
@@ -86,6 +91,7 @@ function AskQuestionCardBody({
   now: number;
   onRespond: (decision: PermissionDecision) => void;
   subagentSource: string | undefined;
+  engineName: string;
 }): React.JSX.Element {
   const pending = entry.state === 'pending';
   const [selections, setSelections] = useState<QuestionSelection[]>(() => input.questions.map(() => emptySelection()));
@@ -116,7 +122,7 @@ function AskQuestionCardBody({
         )}
       >
         <span aria-hidden>?</span>
-        Claude 在提问
+        {engineName} 在提问
         <span
           data-testid="ask-waited"
           className={cn(

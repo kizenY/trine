@@ -79,9 +79,45 @@ function jsonDetail(args: Rec): string | undefined {
   }
 }
 
+function askQuestionToolView(input: Rec, title?: string): ToolView {
+  const rawList = Array.isArray(input['questions']) ? input['questions'] : [];
+  const questions: { question: string; multi: boolean; options: string[] }[] = [];
+  for (const raw of rawList) {
+    if (!isRecord(raw)) continue;
+    const question = str(raw['question'])?.trim();
+    if (question === undefined) continue;
+    const options = Array.isArray(raw['options'])
+      ? raw['options'].filter((o): o is string => typeof o === 'string' && o.trim() !== '')
+      : [];
+    questions.push({ question, multi: raw['is_multi_select'] === true, options });
+  }
+  if (questions.length === 0) {
+    const detail = jsonDetail(input);
+    return {
+      toolName: 'AskUserQuestion',
+      argSummary: toSingleLine(title ?? ''),
+      ...(detail === undefined ? {} : { argDetail: detail }),
+    };
+  }
+  const firstQuestion = questions[0]!.question;
+  const argSummary = toSingleLine(questions.length === 1 ? firstQuestion : `${firstQuestion} 等 ${questions.length} 个问题`);
+  const lines = questions.map((q, i) => {
+    const head = `${questions.length > 1 ? `${i + 1}. ` : ''}${q.question}${q.multi ? '（多选）' : ''}`;
+    if (q.options.length === 0) return head;
+    return `${head}\n${q.options.map((o) => `  - ${o}`).join('\n')}`;
+  });
+  const detail = capArgDetail(lines.join('\n'));
+  return {
+    toolName: 'AskUserQuestion',
+    argSummary,
+    ...(detail === argSummary ? {} : { argDetail: detail }),
+  };
+}
+
 /** 有原始工具名与参数的一次调用 */
 export function toolFromCall(name: string, args: unknown, title?: string): ToolView {
   const input = isRecord(args) ? args : {};
+  if (name === 'ask_question') return askQuestionToolView(input, title);
   const known = BY_NAME[name];
   if (known === undefined) {
     const toolName = name.includes('__') && !name.startsWith('mcp__') ? `mcp__${name}` : name;

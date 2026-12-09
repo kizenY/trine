@@ -2,7 +2,7 @@
  * 会话卡（原型 `.sess`：三行 r1/r2/r3）。列表页与 PC 侧栏共用同一个组件，
  * 靠 `variant` 切紧凑（原型 `.desk-side .sess{padding:9px 11px}`）。
  *
- * r1：状态 pill（+ 后台 N / 驻留）· 标题 · 相对时间
+ * r1：状态 pill（空闲且后台在跑时为「后台 N」）+ 驻留· 标题 · 相对时间
  * r2：lastEvent 单行摘要（等待批准 ✋ amber、运行中 🔧）
  * r3：机器名 · cwd 尾段 · 成本
  *
@@ -29,7 +29,7 @@ import { NavLink } from 'react-router';
 import { BlocksIcon, CheckIcon, PinIcon } from 'lucide-react';
 import type { SessionMeta } from '@trine/core';
 import { CLAUDE_ENGINE_ID } from '@trine/core';
-import { StatePill } from '@/components/shell/StatusDot.tsx';
+import { bgTakesOverPill, StatePill } from '@/components/shell/StatusDot.tsx';
 import { EngineIcon, engineColorClass } from '@/components/shell/EngineIcon.tsx';
 import { formatRelativeTime, truncate } from '@/lib/format.ts';
 import { formatCostIn, useCostCurrency } from '@/lib/currency.ts';
@@ -118,8 +118,12 @@ export function SessionRow({
           {selected && (
             <CheckIcon aria-label="已选中" className="text-brand-ink size-3.5 shrink-0" data-testid="session-row-check" />
           )}
-          {justDone && meta.state !== 'running' && meta.state !== 'waiting_permission' ? (
-            // 「已完成」：run.done 打标的本地提示（看过即消），替换掉「空闲」pill
+          {justDone &&
+          meta.state !== 'running' &&
+          meta.state !== 'waiting_permission' &&
+          !bgTakesOverPill(meta.state, meta.bgRunning) ? (
+            // 「已完成」：run.done 打标的本地提示（看过即消），替换掉「空闲」pill；
+            // 后台任务还在跑时优先显示「后台 N」，那是实时信息
             <span
               data-testid="state-pill"
               data-state="done"
@@ -129,19 +133,14 @@ export function SessionRow({
               已完成
             </span>
           ) : (
-            <StatePill state={meta.state} waitingFor={meta.waitingFor} />
+            /* 主回合空闲但后台任务在跑（agent ≥ 0.7.0 的 bgRunning）：pill 换成「后台 N」 */
+            <StatePill state={meta.state} waitingFor={meta.waitingFor} bgRunning={meta.bgRunning} />
           )}
-          {/* 空闲但子进程里还有后台任务在跑（agent ≥ 0.7.0 的 bgRunning）：弱提示，不当成运行中 */}
-          {meta.bgRunning !== undefined && meta.bgRunning > 0 && meta.state !== 'running' && meta.state !== 'waiting_permission' && (
-            <span data-testid="bg-running-badge" className="text-text-3 shrink-0 text-[11px]">
-              后台 {meta.bgRunning}
-            </span>
-          )}
-          {/* 空闲但子进程还在（agent ≥ 0.10.0 的 live）：占一个名额，有后台任务时上面已提示 */}
+          {/* 空闲但子进程还在（agent ≥ 0.10.0 的 live）：占一个名额；后台任务在跑时 pill 已表达 */}
           {meta.live === true &&
             meta.state !== 'running' &&
             meta.state !== 'waiting_permission' &&
-            !(meta.bgRunning !== undefined && meta.bgRunning > 0) && (
+            !bgTakesOverPill(meta.state, meta.bgRunning) && (
               <span
                 data-testid="live-badge"
                 title="子进程还在，占一个活跃名额；空闲超时、归档或名额不够时回收"

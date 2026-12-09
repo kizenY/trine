@@ -57,7 +57,7 @@ describe('文案渲染与脱敏（D6 硬约束）', () => {
 
   test('提问 / 计划两类挂起请求各有固定文案（只有事件类型，不带正文）', () => {
     const q = renderPushMessage(event({ hint: 'question_pending' }));
-    expect(q.body).toBe('Claude 在提问');
+    expect(q.body).toBe('等待回答');
     expect(Object.keys(q).sort()).toEqual(['body', 'group', 'title']);
     expect(renderPushMessage(event({ hint: 'plan_pending' })).body).toBe('等待批准计划');
   });

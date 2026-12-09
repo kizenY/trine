@@ -127,7 +127,7 @@ export function sessionToMeta(raw: unknown): SessionMeta | undefined {
 }
 
 export type GeminiClient = Pick<AcpClient, 'call' | 'notify' | 'dispose'> &
-  Partial<Pick<AcpClient, 'hold' | 'release' | 'recycle' | 'restart' | 'agentVersion'>>;
+  Partial<Pick<AcpClient, 'hold' | 'release' | 'recycle' | 'retireStale' | 'restart' | 'agentVersion'>>;
 
 export interface GeminiEngineOptions {
   /** 每个进程的 spawn；不给的进程用不了（调用时报错） */
@@ -136,6 +136,8 @@ export interface GeminiEngineOptions {
   clients?: Partial<Record<GeminiProcessName, GeminiClient>>;
   clientVersion?: string;
   clientOptions?: Pick<AcpClientOptions, 'callTimeoutMs' | 'initTimeoutMs' | 'idleMs' | 'startRetryMs'>;
+  /** agy 可执行文件的指纹（见 acp.ts 的 fileStamp）：变了就在下次起 worker 前换新进程 */
+  binaryStamp?: () => string | undefined;
   /** `agy --version`（app 启动时探测）；没启动过进程前就靠它显示 */
   version?: () => Promise<string | undefined>;
   /** 经 agy statusLine 探测一次账号配额（5h / 1w）；不给 = 不上报配额 */
@@ -196,7 +198,9 @@ export class GeminiEngine implements GeminiSessionClient {
             throw new AcpError('没有 agy 可执行文件');
           }),
         clientVersion: options.clientVersion ?? '0',
+        elicitation: name !== 'reader',
         ...options.clientOptions,
+        ...(options.binaryStamp === undefined ? {} : { binaryStamp: options.binaryStamp }),
         ...(name === 'reader' ? { idleMs: options.clientOptions?.idleMs ?? READER_IDLE_MS } : {}),
         now: this.#now,
         log: this.#log,
@@ -233,7 +237,7 @@ export class GeminiEngine implements GeminiSessionClient {
     };
   }
 
-  /** `agy update` 跑完：记下装好的版本；空闲的进程回收，下次调用起新版 */
+  /** `agy update` 跑完：记下装好的版本；进程换成新版（有请求在途的等它们结束再换） */
   noteUpdated(version: string): void {
     if (/^\d/.test(version)) this.#installedVersion = version.slice(0, 64);
     for (const name of ['main', 'full', 'reader'] as const) this.#clients[name].recycle?.();
@@ -293,6 +297,10 @@ export class GeminiEngine implements GeminiSessionClient {
     if (this.#sessions.get(sessionId) !== session) return false;
     this.#sessions.delete(sessionId);
     return true;
+  }
+
+  retireStale(where: GeminiProcess): boolean {
+    return this.#clients[where].retireStale?.() ?? false;
   }
 
   setLoaded(sessionId: string, where: GeminiProcess | undefined): void {
@@ -368,9 +376,13 @@ export class GeminiEngine implements GeminiSessionClient {
     const sessionId = str(params['sessionId']);
     if (sessionId === undefined) return false;
     if (where === 'reader') {
-      // 读历史时不该有审批；万一有，不批
+      // 读历史时不该有审批或提问；万一有，直接取消
       if (method === 'session/request_permission') {
         reply({ outcome: { outcome: 'cancelled' } });
+        return true;
+      }
+      if (method === 'elicitation/create') {
+        reply({ action: 'cancel' });
         return true;
       }
       return false;

@@ -81,6 +81,14 @@ describe('AskQuestionCard · 静态渲染', () => {
     expect(html).not.toContain('data-testid="ask-preview"');
   });
 
+  test('engineName：非 Claude 引擎在头部显示对应引擎名', () => {
+    const html = renderToStaticMarkup(
+      <AskQuestionCard entry={entry()} deviceId="web-1" now={T0 + 5_000} onRespond={() => {}} engineName="Gemini" />,
+    );
+    expect(html).toContain('Gemini 在提问');
+    expect(html).not.toContain('Claude 在提问');
+  });
+
   test('resolved allow：逐题显示读回的答案，本设备回答标注', () => {
     const html = render(
       entry({

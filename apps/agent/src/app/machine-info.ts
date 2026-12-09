@@ -89,6 +89,14 @@ import type {
 // - 0.32.0 起支持 Gemini 引擎（Antigravity CLI 的 `agy acp`，engines[] 里 id `gemini`）；协议不变
 // - 0.32.1 起重连补发按 (流 × 发送方) 各发 sync.request，带 senderDeviceId（服务端的 c2a 按发送方
 //   分子流，issue #3）；旧服务端忽略该字段，补发多一些但仍正确
+// - 0.32.2 起 Gemini 活跃进程声明 ACP form elicitation，ask_question 经 elicitation/create 走
+//   AskUserQuestion 提问卡与 waitingFor='question'（含完全访问进程）；协议不变
+// - 0.32.3 起文件查看支持 git worktree：仓库根在范围内时自动包含经双向校验的 linked worktree，
+//   主仓缺失的路径回退到活跃 worktree，已删除的嵌套 worktree 路径回退到主仓；协议不变
+// - 0.32.4 起 Gemini 识别 agy 自更新后旧进程起不了 worker（fork/exec …agy.<n>.old），无请求在途时换新进程，
+//   这一轮自动重发；agy update 后加载着的空闲会话也换新进程；协议不变
+// - 0.32.5 起 trine 拉起的 agy 带 AGY_CLI_DISABLE_AUTO_UPDATE=true（配额探测的交互模式会触发自更新），
+//   更新只走 agy update；可执行文件指纹变了就在起 worker 前换新进程；协议不变
 // - 0.33.0 起支持 session.new 控制指令与 `trine-agent session new` CLI；会话主题标题
 //   （TRINE_AUTO_TITLE=on 时轮末自动起名 + 列表补名）；网关模型成本估算（~/.trine/pricing.json）
 export const AGENT_VERSION = '0.33.0';

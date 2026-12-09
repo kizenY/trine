@@ -18,6 +18,10 @@
  * 给了就开放多选（规则见 selection.ts）：选中后顶部出现吸顶操作条
  * 「已选 N 个 · 归档 / 取消」，Esc 清空。只有能归档（或在归档视图里能取消归档）
  * 的行可选。
+ *
+ * 组菜单另有「归档此目录的会话（N）」（归档视图里是「取消归档…」）：对组内当前
+ * 可见、可选的行一次走 `onArchiveMany`（可撤销，不确认）。运行中 / 待批准的跳过
+ * ——agent 反正会以 busy 拒绝；全都忙时菜单项灰显。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'react-router';
@@ -63,6 +67,7 @@ import {
 import { useMediaQuery } from '@/components/shell/use-media-query.ts';
 import { useCollapsedGroups } from './collapsed-groups.ts';
 import {
+  archiveLikelyBusy,
   hasRowMenu,
   rowMenuItems,
   SessionRowContextMenu,
@@ -419,6 +424,26 @@ export function SessionList({
     </>
   );
 
+  /** 组菜单的批量归档 / 取消归档；没有可操作的行（旧 agent、空组）就不给 */
+  function bulkArchiveFor(group: SessionGroup): BulkArchiveProps | undefined {
+    if (onArchiveMany === undefined) return undefined;
+    const rows = group.rows.filter(canSelect);
+    if (rows.length === 0) return undefined;
+    const targets = query.archived ? rows : rows.filter((r) => !archiveLikelyBusy(r.meta));
+    return {
+      archived: query.archived,
+      count: targets.length,
+      skipped: rows.length - targets.length,
+      run: () =>
+        swallowRejection(
+          onArchiveMany(
+            targets.map((r) => ({ machineId: r.machineId, sessionId: r.meta.sessionId })),
+            !query.archived,
+          ),
+        ),
+    };
+  }
+
   function renderGroup(group: SessionGroup): React.JSX.Element {
     return (
               <GroupSection
@@ -444,6 +469,7 @@ export function SessionList({
                   ? { onCopyCwd: () => swallowRejection(actions.onCopyCwd?.(group.cwd)) }
                   : {})}
                 pinMove={pinMoveFor(group)}
+                bulkArchive={bulkArchiveFor(group)}
                 {...(onNewSessionIn !== undefined && group.cwd !== ''
                   ? {
                       onNewSession: () => onNewSessionIn(group.machineId, group.cwd),
@@ -488,6 +514,7 @@ function GroupSection({
   onNewSession,
   newSessionBlocked = null,
   pinMove,
+  bulkArchive,
   children,
 }: {
   group: SessionGroup;
@@ -510,6 +537,8 @@ function GroupSection({
   newSessionBlocked?: string | null;
   /** 置顶组的重排（上移 / 下移 / 移到本机最前）；不给 = 不显示这些项 */
   pinMove?: PinMoveProps | undefined;
+  /** 批量归档 / 取消归档这个组里的会话；不给 = 没有这一项 */
+  bulkArchive?: BulkArchiveProps | undefined;
   children: React.ReactNode;
 }): React.JSX.Element {
   // 有待批准 / 搜索筛选中强制展开：点了也收不起来，别假装能收（评审 M5 / minor 3）
@@ -605,6 +634,16 @@ function GroupSection({
   }
   if (onWorkspace !== undefined) menuItems.push({ id: 'workspace', label: '扩展面板…', onSelect: onWorkspace });
   if (onCopyCwd !== undefined) menuItems.push({ id: 'copy-cwd', label: '复制目录', title: group.cwd, onSelect: onCopyCwd });
+  if (bulkArchive !== undefined) {
+    const { archived, count, skipped } = bulkArchive;
+    menuItems.push({
+      id: 'archive-all',
+      label: `${archived ? '取消归档' : '归档'}此目录的会话（${count}）`,
+      disabled: count === 0,
+      ...(skipped > 0 ? { title: `跳过 ${skipped} 个运行中 / 待批准的会话` } : {}),
+      onSelect: bulkArchive.run,
+    });
+  }
   const plus =
     onNewSession === undefined ? null : (
       <Button
@@ -719,6 +758,14 @@ const PIN_MOVE_ITEMS: readonly (readonly [PinMoveAction, string])[] = [
   ['down', '下移'],
   ['top', '移到本机最前'],
 ];
+
+/** 组菜单的批量归档：归档视图里是取消归档；count 是实际会处理的个数，skipped 是跳过的忙碌会话 */
+interface BulkArchiveProps {
+  archived: boolean;
+  count: number;
+  skipped: number;
+  run: () => void;
+}
 
 interface GroupMenuItem {
   /** testid 后缀：`group-menu-<id>` */

@@ -286,12 +286,12 @@ describe('token 校验', () => {
   });
 
   test('token 过期后失效', () => {
-    const now = Date.now();
     const { result } = fullAuth('mbp');
     if (!result.ok) throw new Error('setup');
-    expect(
-      auth.authenticateToken(result.value.token, now + config.tokenTtlMs + 1).ok,
-    ).toBe(false);
+    // 以签发时算出的 expiresAt 为准：先在外面取 Date.now() 会和 verify 内部的时钟差几毫秒，慢机器上必挂
+    const { token, expiresAt } = result.value;
+    expect(auth.authenticateToken(token, expiresAt - 1).ok).toBe(true);
+    expect(auth.authenticateToken(token, expiresAt).ok).toBe(false);
   });
 
   test('设备被吊销后其 token 立刻失效', () => {
