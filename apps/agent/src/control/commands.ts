@@ -37,6 +37,7 @@ export type Subcommand =
       permissionMode?: 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
       engineMode?: 'read-only' | 'workspace' | 'full';
     }
+  | { name: 'session.send'; sessionId: string; text: string }
   | ExtSubcommand;
 
 export interface CommandIO {
@@ -175,6 +176,23 @@ async function runOnline(command: Subcommand, client: ControlClient, io: Command
       if (event.sendError !== undefined) {
         io.print(`注意：首条消息发送失败（会话已建好，可在网页里重发）：${event.sendError}`);
       }
+      return 0;
+    }
+    case 'session.send': {
+      const event = await client.request({
+        op: 'session.send',
+        sessionId: command.sessionId,
+        text: command.text,
+      });
+      if (event?.ev !== 'session.send.response') return unexpected(event, io);
+      if (!event.ok) {
+        io.print(`发送失败：${event.message ?? '未知原因'}`);
+        return 1;
+      }
+      io.print(
+        `已发到会话 ${command.sessionId}（${event.queued === true ? '排队中' : '已送达'}` +
+          `${event.clientMsgId === undefined ? '' : `，消息 ${event.clientMsgId}`}）`,
+      );
       return 0;
     }
     default:

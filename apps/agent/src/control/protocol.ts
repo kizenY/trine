@@ -67,6 +67,16 @@ export const ControlRequestSchema = z.discriminatedUnion('op', [
     permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'bypassPermissions']).optional(),
     engineMode: z.enum(['read-only', 'workspace', 'full']).optional(),
   }),
+  /**
+   * 往已有会话里发一条用户消息（`session send` 子命令）：与网页输入框走同一条内部
+   * 路径（router.sendAsUser），会话不在内存里会先 resume。上限压在内核行长的
+   * MAX_LINE_BYTES 以内，留出 JSON 其余字段的余量。
+   */
+  z.object({
+    op: z.literal('session.send'),
+    sessionId: z.string().min(1).max(128),
+    text: z.string().min(1).max(48 * 1024),
+  }),
 ]);
 export type ControlRequest = z.infer<typeof ControlRequestSchema>;
 
@@ -130,6 +140,14 @@ export const ControlEventSchema = z.discriminatedUnion('ev', [
     engineMode: z.string().optional(),
     /** 会话已建好，但首条消息发送失败（可在网页里重发） */
     sendError: z.string().optional(),
+    message: z.string().optional(),
+  }),
+  z.object({
+    ev: z.literal('session.send.response'),
+    ok: z.boolean(),
+    clientMsgId: z.string().optional(),
+    /** true = 会话正在跑，消息排进了它的命令链 */
+    queued: z.boolean().optional(),
     message: z.string().optional(),
   }),
   /** 请求出错；`fatal` 时 daemon 随后关闭连接 */

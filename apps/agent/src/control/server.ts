@@ -61,6 +61,11 @@ export interface ControlHost {
     engineMode?: string;
     sendError?: string;
   }>;
+  /** 往已有会话里发一条用户消息（session.send）；不给 = 不支持（测试） */
+  sendToSession?: (args: {
+    sessionId: string;
+    text: string;
+  }) => Promise<{ clientMsgId: string; queued: boolean }>;
 }
 
 export interface ControlServerOptions {
@@ -337,6 +342,28 @@ export class ControlServer {
           engine: result.engine,
           ...(result.engineMode === undefined ? {} : { engineMode: result.engineMode }),
           ...(result.sendError === undefined ? {} : { sendError: result.sendError }),
+        });
+        return;
+      }
+      case 'session.send': {
+        const send = this.host.sendToSession;
+        if (send === undefined) throw new Error('这个 agent 不支持往会话里发消息');
+        let result;
+        try {
+          result = await send({ sessionId: request.sessionId, text: request.text });
+        } catch (err) {
+          this.#send(conn, {
+            ev: 'session.send.response',
+            ok: false,
+            message: err instanceof Error ? err.message : String(err),
+          });
+          return;
+        }
+        this.#send(conn, {
+          ev: 'session.send.response',
+          ok: true,
+          clientMsgId: result.clientMsgId,
+          queued: result.queued,
         });
         return;
       }

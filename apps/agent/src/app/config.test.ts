@@ -135,6 +135,16 @@ describe('parseSubcommand', () => {
     expect(() => parseSubcommand(['status', '--now'], {})).toThrow(/不认识的开关/);
   });
 
+  test('session send：--id + --text / --text-file，缺参数报错', () => {
+    expect(parseSubcommand(['session', 'send', '--id', 's1', '--text', '你好'], {})?.command).toEqual({
+      name: 'session.send',
+      sessionId: 's1',
+      text: '你好',
+    });
+    expect(() => parseSubcommand(['session', 'send', '--text', 'x'], {})).toThrow(/--id/);
+    expect(() => parseSubcommand(['session', 'send', '--id', 's1'], {})).toThrow(/--text/);
+  });
+
   test('--home 覆盖 TRINE_HOME，两种写法都收；默认 ~/.trine', () => {
     expect(parseSubcommand(['pair', '--home', '/tmp/a'], { TRINE_HOME: '/x' })?.home).toBe('/tmp/a');
     expect(parseSubcommand(['pair', '--home=/tmp/b'], {})?.home).toBe('/tmp/b');

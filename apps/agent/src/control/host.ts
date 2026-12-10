@@ -58,6 +58,8 @@ export function agentControlHost(app: AgentApp): ControlHost {
         deepLink: `${httpBase(app.node.serverUrl)}/s/${app.node.machineId}/${result.sessionId}`,
       };
     },
+    // 与网页输入框同一条路径：会话不在内存里会 resume，跑着的会话排进命令链
+    sendToSession: ({ sessionId, text }) => app.router.sendAsUser(sessionId, text),
   };
 }
 

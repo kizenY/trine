@@ -6,6 +6,7 @@
  * 常用的开关（--pair / --server / --home / --name / --claude-bin），其余走 env。
  */
 import { assertEnrollmentUrl, httpBase } from '@trine/core/net';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { Subcommand } from '../control/commands.ts';
@@ -103,6 +104,7 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
       trine-agent restart [--now] [--note TEXT] [--continue PROMPT] [--session ID] [--home DIR]
       trine-agent restart cancel [--home DIR]
       trine-agent session new --cwd DIR --prompt TEXT [--engine claude|codex] [--model M] [--permission-mode MODE] [--engine-mode MODE] [--home DIR]
+      trine-agent session send --id SESSION (--text TEXT | --text-file PATH) [--home DIR]
 
   --enroll        未注册时从隐藏终端输入（或 stdin 一行）读取短期邀请，不保存
   --pair          启动后打出配对二维码，等 client 扫码并在终端确认 SAS
@@ -140,6 +142,10 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
     --model M       模型；省略用 agent 自己的默认模型
     --permission-mode MODE  Claude 权限模式（default/acceptEdits/plan/bypassPermissions），默认 default
     --engine-mode MODE     Codex 权限模式（read-only/workspace/full），仅 --engine codex 时用
+  session send    往已有会话里发一条用户消息（与网页输入框同一条路径，跑着的会话会排队）
+    --id SESSION    目标会话 id
+    --text TEXT     消息内容（短文本）
+    --text-file PATH  从 UTF-8 文件读消息内容（优先于 --text，中文/长文本推荐）
   selfcheck       加载全部代码后退出（重启预检用）
 
 env：TRINE_DEFAULT_MODEL  TRINE_MAX_SESSIONS  TRINE_IDLE_TIMEOUT_MS  TRINE_AUTO_TITLE=on（默认关；开=自动给会话起主题标题）
@@ -201,7 +207,12 @@ export function parseSubcommand(
       restartFlags[arg.slice(2)] = value;
       continue;
     }
-    if (isSession && ['--cwd', '--prompt', '--engine', '--model', '--permission-mode', '--engine-mode'].includes(arg)) {
+    if (
+      isSession &&
+      ['--cwd', '--prompt', '--engine', '--model', '--permission-mode', '--engine-mode', '--id', '--text', '--text-file'].includes(
+        arg,
+      )
+    ) {
       const value = argv[++i];
       if (value === undefined || value === '') throw new ConfigError(`${arg} 需要一个值`);
       sessionFlags[arg.slice(2)] = value;
@@ -288,6 +299,25 @@ export function parseSubcommand(
           : { permissionMode: permissionMode as 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions' }),
         ...(engineMode === undefined ? {} : { engineMode: engineMode as 'read-only' | 'workspace' | 'full' }),
       };
+    } else if (verb === 'send' && args.length === 0) {
+      const sessionId = sessionFlags.id;
+      if (sessionId === undefined || sessionId === '') throw new ConfigError('session send 需要 --id SESSION');
+      // 含中文/长文本时优先走 --text-file：argv 在终端/子进程间传递会被编码坑
+      let text = sessionFlags.text;
+      const textFile = sessionFlags['text-file'];
+      if (textFile !== undefined) {
+        try {
+          text = readFileSync(resolve(textFile), 'utf8');
+        } catch (err) {
+          throw new ConfigError(`读不了 --text-file：${(err as Error).message}`);
+        }
+      }
+      const trimmed = text?.trim();
+      if (trimmed === undefined || trimmed === '') {
+        throw new ConfigError('session send 需要 --text TEXT 或 --text-file PATH');
+      }
+      if (trimmed.length > 48 * 1024) throw new ConfigError('消息太长：session send 上限 48KB');
+      command = { name: 'session.send', sessionId, text: trimmed };
     }
   }
   if (command === undefined) {

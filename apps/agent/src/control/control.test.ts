@@ -54,6 +54,9 @@ class FakeHost implements ControlHost {
   /** session.new 的参数记录与可替换结果（测试按需接上 createSession） */
   createSessionCalls: Parameters<NonNullable<ControlHost['createSession']>>[0][] = [];
   createSession: ControlHost['createSession'] | undefined = undefined;
+  /** session.send 的参数记录与可替换结果 */
+  sendToSessionCalls: Parameters<NonNullable<ControlHost['sendToSession']>>[0][] = [];
+  sendToSession: ControlHost['sendToSession'] | undefined = undefined;
 
   status() {
     return { machineId: 'm-test', name: 'test-box', online: true, devices: this.devices.length };
@@ -246,6 +249,40 @@ describe('控制通道：session.new', () => {
     const io = new ScriptIO([]);
     expect(await run({ name: 'session.new', cwd: '/r', prompt: 'x' }, io)).toBe(1);
     expect(io.output).toContain('agent 没有在运行');
+  });
+});
+
+describe('控制通道：session.send', () => {
+  test('把消息投进指定会话，打印投递结果', async () => {
+    const host = new FakeHost();
+    host.sendToSession = async (args) => {
+      host.sendToSessionCalls.push(args);
+      return { clientMsgId: 'msg-1', queued: true };
+    };
+    await startServer(host);
+    const io = new ScriptIO([]);
+    expect(await run({ name: 'session.send', sessionId: 'sess-9', text: '你好' }, io)).toBe(0);
+    expect(host.sendToSessionCalls).toEqual([{ sessionId: 'sess-9', text: '你好' }]);
+    expect(io.output).toContain('已发到会话 sess-9');
+    expect(io.output).toContain('排队中');
+  });
+
+  test('投递报错 → 退出码 1 并打印原因', async () => {
+    const host = new FakeHost();
+    host.sendToSession = async () => {
+      throw new Error('找不到会话 sess-x');
+    };
+    await startServer(host);
+    const io = new ScriptIO([]);
+    expect(await run({ name: 'session.send', sessionId: 'sess-x', text: 'hi' }, io)).toBe(1);
+    expect(io.output).toContain('发送失败：找不到会话 sess-x');
+  });
+
+  test('agent 不支持往会话里发消息（旧版本）→ 退出码 1', async () => {
+    await startServer(new FakeHost()); // 没接 sendToSession
+    const io = new ScriptIO([]);
+    expect(await run({ name: 'session.send', sessionId: 's', text: 'x' }, io)).toBe(1);
+    expect(io.output).toContain('不支持往会话里发消息');
   });
 });
 
