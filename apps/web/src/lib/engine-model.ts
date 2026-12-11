@@ -139,7 +139,16 @@ export function effortOptions(
   return { efforts: entry.efforts, defaultEffort: entry.defaultEffort };
 }
 
-/** 保存的默认强度要经过当前机器 / 模型的能力检查；不支持时跟随引擎配置。 */
+/** 没保存默认强度时新会话预选 high（Claude SDK 的默认档；模型不支持时仍跟随引擎配置） */
+export const DEFAULT_NEW_SESSION_EFFORT = 'high';
+
+/**
+ * 新会话的推理强度：保存的默认值优先，没过能力检查就跟随引擎配置；
+ * 没保存过时预选 {@link DEFAULT_NEW_SESSION_EFFORT}（模型支持才选）。
+ */
 export function preferredEffort(engine: EngineSummary | undefined, model: string, preferred: string | undefined): string | undefined {
-  return preferred !== undefined && effortOptions(engine, model)?.efforts.includes(preferred) === true ? preferred : undefined;
+  const options = effortOptions(engine, model);
+  if (options === undefined) return undefined;
+  if (preferred !== undefined) return options.efforts.includes(preferred) ? preferred : undefined;
+  return options.efforts.includes(DEFAULT_NEW_SESSION_EFFORT) ? DEFAULT_NEW_SESSION_EFFORT : undefined;
 }

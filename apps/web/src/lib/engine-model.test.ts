@@ -137,6 +137,16 @@ describe('effortOptions', () => {
     expect(preferredEffort(codex, 'a', 'high')).toBeUndefined();
     expect(preferredEffort(codex, 'b', 'ultra')).toBeUndefined();
   });
+
+  test('没保存默认值时预选 high；模型没有 high 就跟随配置', () => {
+    const claude: EngineSummary = { id: 'claude', displayName: 'Claude', available: true, capabilities: { effort: true }, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] };
+    expect(preferredEffort(claude, 'deepseek-flash[1m]', undefined)).toBe('high');
+    // Codex 目录里只有 low / ultra：不硬塞 high
+    const codex: EngineSummary = { ...engine, id: 'codex', displayName: 'Codex', available: true };
+    expect(preferredEffort(codex, 'a', undefined)).toBeUndefined();
+    // 保存的值不合法时也不回退到 high
+    expect(preferredEffort(codex, 'a', 'max')).toBeUndefined();
+  });
   test('引擎不支持、模型没有强度、手填的模型：都不显示', () => {
     expect(effortOptions({ ...engine, capabilities: {} }, 'a')).toBeUndefined();
     expect(effortOptions(engine, 'b')).toBeUndefined();
