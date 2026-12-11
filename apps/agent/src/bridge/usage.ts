@@ -68,14 +68,35 @@ function windowFromFraction(utilization: unknown, resetsAt: unknown): RateLimitW
   return { percent: roundPercent(fraction * 100), ...(resets === undefined ? {} : { resetsAt: resets }) };
 }
 
-/** `getContextUsage()` 的应答 → ContextUsage */
-export function contextUsageFrom(response: unknown, now: number): ContextUsage | undefined {
+/** 带 `[1m]` 后缀的模型（DeepSeek / Gemini 等走网关的模型也这么写）上下文是 1M */
+const ONE_MILLION_TOKENS = 1_000_000;
+
+/**
+ * `getContextUsage()` 的应答 → ContextUsage。
+ *
+ * 上限取模型自己的上下文窗口：`maxTokens` 可能是更小的自动压缩窗口
+ * （`CLAUDE_CODE_AUTO_COMPACT_WINDOW` / settings 的 autoCompactWindow），
+ * 直接拿来显示会让 1M 模型看起来只有几十万。`rawMaxTokens` 是 SDK 给的原始窗口，
+ * 有就优先用；模型名带 `[1m]` 时再兜底到 1M（与 CLI 判断 `[1m]` 的规则一致）。
+ * 百分比按修正后的上限重算，不用应答里的 `percentage`（它按自动压缩窗口算）。
+ *
+ * @param modelHint 会话当前模型；应答的 `model` 为空 / 缺失时用
+ */
+export function contextUsageFrom(
+  response: unknown,
+  now: number,
+  modelHint?: string | undefined,
+): ContextUsage | undefined {
   const r = record(response);
   const used = finite(r?.['totalTokens']);
-  const max = finite(r?.['maxTokens']);
-  if (used === undefined || max === undefined || used < 0 || max <= 0) return undefined;
-  const percent = finite(r?.['percentage']) ?? (used / max) * 100;
-  return { usedTokens: Math.round(used), maxTokens: Math.round(max), percent: roundPercent(percent), at: now };
+  const raw = finite(r?.['rawMaxTokens']);
+  const reported = finite(r?.['maxTokens']);
+  const base = raw !== undefined && raw > 0 ? raw : reported;
+  if (used === undefined || base === undefined || used < 0 || base <= 0) return undefined;
+  const reportedModel = r?.['model'];
+  const model = typeof reportedModel === 'string' && reportedModel !== '' ? reportedModel : modelHint;
+  const max = model !== undefined && /\[1m\]/i.test(model) ? Math.max(base, ONE_MILLION_TOKENS) : base;
+  return { usedTokens: Math.round(used), maxTokens: Math.round(max), percent: roundPercent((used / max) * 100), at: now };
 }
 
 /** `rate_limit_event` 的 rate_limit_info → 限额更新；认不出任何窗口返回 undefined */

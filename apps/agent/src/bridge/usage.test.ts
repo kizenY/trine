@@ -15,6 +15,29 @@ describe('contextUsageFrom', () => {
     expect(contextUsageFrom({ totalTokens: 210_000, maxTokens: 200_000 }, 0)?.percent).toBe(105);
   });
 
+  test('rawMaxTokens 是模型原始窗口，优先于自动压缩窗口', () => {
+    expect(
+      contextUsageFrom({ totalTokens: 250_000, maxTokens: 250_000, rawMaxTokens: 1_000_000, percentage: 100 }, 0),
+    ).toMatchObject({ usedTokens: 250_000, maxTokens: 1_000_000, percent: 25 });
+  });
+
+  test('模型名带 [1m] 时上限至少 1M（网关模型也会这么标）', () => {
+    // 应答自带 model
+    expect(contextUsageFrom({ totalTokens: 250_000, maxTokens: 250_000, model: 'deepseek-flash[1m]' }, 0)).toMatchObject({
+      maxTokens: 1_000_000,
+      percent: 25,
+    });
+    // 应答没带 model：用会话的当前模型
+    expect(contextUsageFrom({ totalTokens: 500_000, maxTokens: 500_000 }, 0, 'gemini-4-neon[1m]')).toMatchObject({
+      maxTokens: 1_000_000,
+      percent: 50,
+    });
+    // 已经是 1M 及以上不动
+    expect(contextUsageFrom({ totalTokens: 1, maxTokens: 2_000_000, model: 'x[1m]' }, 0)?.maxTokens).toBe(2_000_000);
+    // 没有 [1m] 后缀照原样
+    expect(contextUsageFrom({ totalTokens: 1, maxTokens: 200_000, model: 'deepseek-flash' }, 0)?.maxTokens).toBe(200_000);
+  });
+
   test('形状不认识返回 undefined', () => {
     expect(contextUsageFrom(undefined, 0)).toBeUndefined();
     expect(contextUsageFrom({ totalTokens: 1 }, 0)).toBeUndefined();
