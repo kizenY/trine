@@ -59,9 +59,10 @@ export function compareSessions(a: SessionRowData, b: SessionRowData): number {
 }
 
 /**
- * 行档位：等待批准 > **已完成（未看过）** > 运行中 > 其余。
- * 「已完成」插在等待与运行之间——刚干完的活最值得被瞥一眼，但不能压过
- * 等你批准的事（参考 claude-float 的托盘排序：空闲（刚完成）在最上，等待靠徽章提示）。
+ * 行档位：等待批准 > 运行中 / **已完成（未看过）**（同一档）> 其余。
+ * 「已完成」与运行中同级——刚干完的活和正在跑的活一样值得被瞥一眼，但不能压过
+ * 等你批准的事（参考 claude-float 的托盘排序：空闲（刚完成）在最上，等待靠徽章提示）；
+ * 同档内按最后活动时间倒序。
  */
 function rowRank(row: SessionRowData): number {
   const rank = STATE_RANK[row.meta.state];

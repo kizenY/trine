@@ -279,8 +279,10 @@ export function seedKnownModels(prefs: Prefs): Prefs {
     prefs.knownModelsSeed < 3
       ? prefs.knownModels.filter((m) => !LEGACY_KNOWN_MODELS.includes(m.replace(/\[[^\]]*\]$/, '')))
       : prefs.knownModels;
-  // v5：撤掉预置的 DeepSeek 网关模型（见 REMOVED_KNOWN_MODELS）
-  if (prefs.knownModelsSeed < 5) {
+  // v5：撤掉 v4 预置的 DeepSeek 网关模型（见 REMOVED_KNOWN_MODELS）。
+  // 只对 truly 经过 v4 的 prefs 做：上游从没发过 v4，3→5 的用户列表里的
+  // deepseek 名字是他们自己加的，不能删。
+  if (prefs.knownModelsSeed === 4) {
     kept = kept.filter((m) => !REMOVED_KNOWN_MODELS.includes(m));
   }
   const known = new Set(kept);
