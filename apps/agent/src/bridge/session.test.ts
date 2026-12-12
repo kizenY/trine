@@ -16,6 +16,7 @@ import {
   type ClaudeSessionOptions,
   type SessionRuntimeMeta,
 } from './session.ts';
+import { PriceTableSchema } from './pricing.ts';
 import type { EventBody } from './types.ts';
 
 /** 造一条 result 消息 */
@@ -578,8 +579,8 @@ describe('ClaudeSession · 错误与续跑', () => {
           total_cost_usd: 0.5,
         }),
       ],
-      // 第二轮：新 query 从 0 重新累计，本轮花 0.3
-      [assistantMessage('恢复'), resultMessage({ total_cost_usd: 0.3 })],
+      // 第二轮：resume 的 query 累计值是历史 0.5 + 本轮 0.3（实测 resume 不清零）
+      [assistantMessage('恢复'), resultMessage({ total_cost_usd: 0.8 })],
     ]);
 
     session.send('m1', '你好');
@@ -588,6 +589,59 @@ describe('ClaudeSession · 错误与续跑', () => {
 
     // 会话累计 = 基线 0.5 + 当前 query 0.3；直接赋值的写法会得到 0.3
     expect(session.costUsd).toBeCloseTo(0.8, 6);
+    await session.close();
+  });
+
+  test('resume 先读会话累计用量做基线，第一轮不能把整段历史算成一次回答', async () => {
+    // 实测：resume 的第一条 result 里 modelUsage 是「会话历史累计 + 本轮」。
+    // 冷启动（本进程没见过这个会话）时内存里没有基线，必须在发首条消息前用
+    // session.model_usage 打底，否则这张完成卡会把整段历史都算进去。
+    const seeded = {
+      session: {
+        total_cost_usd: 1.2,
+        model_usage: {
+          'deepseek-flash': {
+            inputTokens: 1_000_000,
+            outputTokens: 100_000,
+            cacheReadInputTokens: 2_000_000,
+            cacheCreationInputTokens: 0,
+            costUSD: 1.2,
+          },
+        },
+      },
+    };
+    const pricing = PriceTableSchema.parse({
+      models: { 'deepseek-flash': { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 } },
+    });
+    const { session, events } = makeSession(
+      [
+        [
+          resultMessage({
+            total_cost_usd: 1.25,
+            modelUsage: {
+              'deepseek-flash': {
+                inputTokens: 1_010_000,
+                outputTokens: 100_000,
+                cacheReadInputTokens: 2_000_000,
+                cacheCreationInputTokens: 0,
+                costUSD: 1.25,
+              },
+            },
+          }),
+        ],
+      ],
+      { resume: true, priceTable: pricing },
+      {
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: () => Promise.resolve(seeded),
+      },
+    );
+
+    session.send('m1', '继续');
+    await waitFor(() => events.some((e) => e.type === 'run.done'), 3_000);
+
+    // 本轮只新增 1 万 input：1e4 × $1/M = $0.01；历史那 100 万不该出现在完成卡里
+    const done = events.find((e) => e.type === 'run.done') as { costUsd: number };
+    expect(done.costUsd).toBeCloseTo(0.01, 10);
     await session.close();
   });
 

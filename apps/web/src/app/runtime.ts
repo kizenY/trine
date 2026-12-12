@@ -46,6 +46,23 @@ export const runtimeState = createStore<RuntimeState>()(() => ({
 let elector: LeaderElector | null = null;
 let booted = false;
 
+/**
+ * 页内导航钩子：路由外壳挂载后由 Layout 注册。站内深链（PWA 启动参数、
+ * claude-float 的 trine:navigate）走它换一屏；UI 还没挂上时才退回整页导航。
+ * 用可变引用而不是 import router，避免 runtime → router → Layout → runtime 的环。
+ */
+let navigateTo: ((path: string) => void) | null = null;
+
+export function setNavigate(fn: ((path: string) => void) | null): void {
+  navigateTo = fn;
+}
+
+/** 站内深链：已打开就交给 React Router（不重下资源/不重连 WS）；冷启动退回整页 */
+function openPath(path: string): void {
+  if (navigateTo !== null) navigateTo(path);
+  else location.assign(path);
+}
+
 export async function boot(): Promise<void> {
   if (booted) return;
   booted = true;
@@ -64,7 +81,9 @@ export async function boot(): Promise<void> {
         const path = target.pathname + target.search + target.hash;
         // 冷启动时 Chromium 也会把启动 URL 投给 launchQueue，此时页面已在这个 URL 上；
         // 目标与当前一致就不导航，省一次多余的整页重载（review #6）。
-        if (path !== location.pathname + location.search + location.hash) location.assign(path);
+        // 已打开时走页内路由：location.assign 会整页重载，重下资源 + 重连 WS，
+        // 从浮窗点会话会明显卡一下（launch_handler 的 focus-existing 本意是复用窗口）。
+        if (path !== location.pathname + location.search + location.hash) openPath(path);
       } catch {
         // 畸形 URL：忽略，保持当前页
       }

@@ -124,6 +124,11 @@ export function NewSessionSheet({
 
   const machine = machines[machineId];
   const engines = creatableEngines(machine?.info);
+  const followMachineModel = useTrine((s) => s.prefs.followMachineModel);
+  const machineDefaultModel = machine?.info?.defaultModel;
+  // 「跟随机器默认」：换模型只改 agent 配置；机器没上报（旧 agent）时退回本地设置
+  const preferredDefaultModel =
+    followMachineModel && machineDefaultModel !== undefined ? machineDefaultModel : defaultModel;
   // 选的引擎这台机器上没有（换了机器）：退回默认引擎，再退回第一个能用的
   const engine =
     engines.find((e) => e.id === engineId) ??
@@ -234,18 +239,18 @@ export function NewSessionSheet({
   useEffect(() => {
     if (!open) return;
     setEngineId(null);
-    setModel(defaultModel);
+    setModel(preferredDefaultModel);
     setModeState(initialModeState(defaultMode));
     setStart(null);
     setPrompt('');
-  }, [open, defaultModel, defaultMode]);
+  }, [open, preferredDefaultModel, defaultMode]);
 
   // 引擎一变，模型和权限模式都要换成这个引擎的默认：另一个引擎的模型名在这里没有意义
   const engineKey = engine?.id;
   useEffect(() => {
     if (!open || engineKey === undefined) return;
     if (engineModes === undefined) {
-      setModel(defaultModel);
+      setModel(preferredDefaultModel);
       setModeState(initialModeState(defaultMode));
       setEngineMode({ value: undefined, pending: null });
     } else {

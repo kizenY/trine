@@ -145,7 +145,7 @@ import {
   translateMessage,
   type TranslateState,
 } from './translate.ts';
-import type { PriceTable } from './pricing.ts';
+import type { PriceTable, TokenCounts } from './pricing.ts';
 import type { EventBody, EventBodyOf } from './types.ts';
 import { contextUsageFrom, rateLimitPatchFromEvent, type RateLimitPatch } from './usage.ts';
 
@@ -175,6 +175,8 @@ const REWIND_FILES_TIMEOUT_MS = 30_000;
 
 /** 每轮结束后取 context 用量的超时（控制请求，实测 ~2s） */
 const CONTEXT_USAGE_TIMEOUT_MS = 15_000;
+/** resume 时读取会话累计用量（成本基线）的超时：只影响首条消息的启动延迟 */
+const COST_BASELINE_TIMEOUT_MS = 10_000;
 
 /** 子 agent task_id → 父 toolUseId 映射的容量（量小，超限淘汰最早的） */
 const MAX_SUBAGENT_PARENTS = 500;
@@ -324,6 +326,8 @@ export class ClaudeSession implements EngineSession {
   #currentQueryCostUsd = 0;
   /** 第三方模型价目表；undefined = 用 SDK 的 total_cost_usd */
   readonly #priceTable: PriceTable | undefined;
+  /** 成本基线读取失败只提示一次，避免每个 resume 的 query 刷日志 */
+  #costBaselineWarned = false;
   #lastActivityAt: number;
   #closed = false;
   #resumeRequested: boolean;
@@ -1014,9 +1018,15 @@ export class ClaudeSession implements EngineSession {
    * query 被拆 → reject，交给 #runOne 分类。
    */
   async #pumpOnce(content: UserContent, clientMsgId: string | undefined): Promise<void> {
-    if (this.#query === undefined) {
+    const starting = this.#query === undefined;
+    // #startQuery 会把 #resumeRequested 复位，先记下来
+    const resumed = starting && this.#resumeRequested;
+    if (starting) {
       this.#startQuery();
     }
+    // resume 的 query 会用会话历史给累计用量打底（见 #seedCostBaseline）；
+    // 必须在推入首条消息之前读，否则读到的是「历史 + 本轮」
+    if (resumed) await this.#seedCostBaseline();
     const push = this.#pushInput;
     if (push === undefined) throw new Error('输入流未就绪');
 
@@ -1121,6 +1131,65 @@ export class ClaudeSession implements EngineSession {
     // 落盘的快照里还是「运行中」，没有对账点就会永远走秒（评审 M2）。每次起进程
     // 都发一帧当前快照（拆进程时已把在跑的标成 stopped；新实例则为空）
     this.#emit({ type: 'bgtask.snapshot', tasks: this.#bgTasks.snapshot() });
+  }
+
+  /**
+   * 用 SDK 的会话累计用量给成本基线打底。
+   *
+   * 实测 Claude Code 2.1.296 + SDK 0.3.251：`resume` 起的新 query，第一条 result
+   * 的 `modelUsage` 是**整段会话的历史累计 + 本轮**（SDK 文档的 "resumed sessions
+   * start fresh" 与实测不符；同进程续跑和进程重启后 resume 都一样）。没有基线就会
+   * 把整段历史算成这一次回答的花费——会话越长，被误报的那一轮越离谱。
+   *
+   * 发首条消息前调 `session.model_usage`，它恰好就是 CLI 将要加到本轮上的历史值
+   * （见 `usage_EXPERIMENTAL…`：接口名字带实验标记，老 CLI 不支持时只记日志）。
+   */
+  async #seedCostBaseline(): Promise<void> {
+    const q = this.#query;
+    if (q === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let response: Awaited<ReturnType<Query['usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET']>>;
+    try {
+      response = await Promise.race([
+        q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('读取会话累计用量超时')), COST_BASELINE_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (err) {
+      if (!this.#costBaselineWarned) {
+        this.#costBaselineWarned = true;
+        this.#log(`[session ${this.sessionId}] 读取会话累计用量失败，本轮成本可能偏高：${errorText(err)}`);
+      }
+      return;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    const session = response?.session;
+    if (session === undefined) return;
+    const tokens: Record<string, TokenCounts> = {};
+    const modelCosts: Record<string, number> = {};
+    for (const [model, usage] of Object.entries(session.model_usage ?? {})) {
+      tokens[model] = {
+        input: usage.inputTokens,
+        output: usage.outputTokens,
+        cacheRead: usage.cacheReadInputTokens,
+        cacheWrite: usage.cacheCreationInputTokens,
+      };
+      if (typeof usage.costUSD === 'number' && Number.isFinite(usage.costUSD)) {
+        modelCosts[model] = usage.costUSD;
+      }
+    }
+    this.#translate.lastTokens = tokens;
+    this.#translate.lastModelCostUsd = modelCosts;
+    const total = session.total_cost_usd;
+    this.#translate.lastCostUsd = typeof total === 'number' && Number.isFinite(total) ? total : 0;
+    if (this.#priceTable === undefined && this.#translate.lastCostUsd > 0) {
+      // 没有价目表时 SDK 的累计成本就是真价：把它作为历史基线，
+      // 「本会话成本」跨进程重启不会归零。有价目表时 SDK 的价目不可用，
+      // 历史成本无法还原，只能从本进程起算。
+      this.#costBaselineUsd = this.#translate.lastCostUsd;
+    }
   }
 
   /**
@@ -1439,17 +1508,18 @@ export class ClaudeSession implements EngineSession {
     this.#round = undefined;
     if (round !== undefined) this.#reconcileRoundByResult(round, message);
 
-    // 成本是「跨 query 基线 + 当前 query 累计」两段式：SDK 的 total_cost_usd
-    // 是 **per-query() 累计**，且文档明说 resumed session 从头算
-    // （"resumed sessions start fresh"）。直接赋值会让 resume 后会话成本
-    // 从 $1.20 缩水成本轮的 $0.05。
-    if (this.#priceTable !== undefined && pricedRunUsd !== undefined) {
-      // 价目表模式：累加本 turn 自算的增量（与 run.done 同一来源，口径一致）
+    // 成本是「跨 query 基线 + 当前 query 累计」两段式。注意 SDK 的 total_cost_usd
+    // 在 resume 时**不是**从 0 起算：实测会把整段会话历史算进去（文档说
+    // "resumed sessions start fresh"，与 2.1.296 的实际行为不符），所以这里只能
+    // 累加每轮的增量（run.done 的 costUsd），不能直接赋值累计值。
+    if (pricedRunUsd !== undefined) {
       this.#currentQueryCostUsd += pricedRunUsd;
-    } else {
+    } else if (this.#priceTable === undefined) {
+      // 没有价目表时 SDK 的累计值就是真价。翻译失败、没出 run.done 时用它兜底；
+      // 扣掉已折进基线的部分，避免 resume 后把历史再算一遍。
       const raw = message.total_cost_usd;
       if (typeof raw === 'number' && Number.isFinite(raw)) {
-        this.#currentQueryCostUsd = raw;
+        this.#currentQueryCostUsd = Math.max(this.#currentQueryCostUsd, raw - this.#costBaselineUsd);
       }
     }
     this.#costUsd = this.#costBaselineUsd + this.#currentQueryCostUsd;
@@ -1592,14 +1662,12 @@ export class ClaudeSession implements EngineSession {
 
   /** 拆掉当前 query（stop / 续跑前 / 流意外结束）；同步完成，读取循环见 #query 已换即退出 */
   #teardownQuery(): void {
-    // 当前 query 的成本折进基线：新 query 的 total_cost_usd 会从 0 重新累计，
-    // 不折进去的话续跑轮的花费会被 translate 的 delta 计算 clamp 成 0
+    // 当前 query 的会话成本折进基线（跨 query 累加，会话成本不缩水）
     this.#costBaselineUsd += this.#currentQueryCostUsd;
     this.#currentQueryCostUsd = 0;
-    this.#translate.lastCostUsd = 0;
-    // 新 query 的 modelUsage 从 0 重新累计，价目表基线一并清零（否则增量会被 clamp 成 0）
-    this.#translate.lastTokens = {};
-    this.#translate.lastModelCostUsd = {};
+    // **不要**清 translate 的用量基线：resume 起的新 query 会把整段会话历史
+    // 重新塞进第一条 result 的 modelUsage（实测，见 #seedCostBaseline），
+    // 基线清掉就会把历史算成本轮花费。基线由新 query 启动时的 seed 校准。
     this.#round = undefined;
     // 子进程一拆，在跑的后台任务随之死亡
     this.#syncBgTasks(this.#bgTasks.markAllStopped());

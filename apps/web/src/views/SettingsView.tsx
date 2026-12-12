@@ -744,6 +744,7 @@ function SessionDefaults(): React.JSX.Element {
   const client = useClient();
   const models = useTrine((s) => s.prefs.knownModels);
   const defaultModel = useTrine((s) => s.prefs.defaultModel);
+  const followMachineModel = useTrine((s) => s.prefs.followMachineModel);
   const defaultMode = useTrine((s) => s.prefs.defaultPermissionMode);
   const [draft, setDraft] = useState('');
   // 选 bypass 作为默认值同样两击确认（同一个状态机，见 permission-mode.ts）
@@ -753,7 +754,7 @@ function SessionDefaults(): React.JSX.Element {
 
   const applyDraft = (): void => {
     if (draft.trim() === '') return;
-    client?.updatePrefs({ defaultModel: draft.trim() });
+    client?.updatePrefs({ defaultModel: draft.trim(), followMachineModel: false });
     setDraft('');
   };
 
@@ -762,12 +763,19 @@ function SessionDefaults(): React.JSX.Element {
       <h3 className="mb-1 font-medium">Claude Code</h3>
       <div className="text-text-3 text-[11px] tracking-[0.05em] uppercase">模型</div>
       <div className="flex flex-wrap gap-1.5">
+        <Chip
+          data-testid="default-model-follow"
+          selected={followMachineModel}
+          onClick={() => client?.updatePrefs({ followMachineModel: true })}
+        >
+          跟随机器默认
+        </Chip>
         {chips.map((m) => (
           <Chip
             key={m}
             data-testid="default-model"
-            selected={defaultModel === m}
-            onClick={() => client?.updatePrefs({ defaultModel: m })}
+            selected={!followMachineModel && defaultModel === m}
+            onClick={() => client?.updatePrefs({ defaultModel: m, followMachineModel: false })}
             className="font-mono"
           >
             {m}

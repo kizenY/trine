@@ -149,6 +149,11 @@ export const PrefsSchema = z.object({
   listShowTemp: z.boolean().catch(false),
   /** 新建会话预选的模型（设置页可改）。`.catch` 同 listGroupBy：缺字段 / 坏值落默认 */
   defaultModel: z.string().min(1).catch(DEFAULT_SESSION_MODEL),
+  /**
+   * 新建会话是否跟随「机器默认模型」（MachineInfo.defaultModel）。默认开：换模型只改 agent 配置，
+   * 不必每台设备的设置页再改一次；关掉后仍用上面的 defaultModel。
+   */
+  followMachineModel: z.boolean().catch(true),
   /** 新建会话预选的权限模式（设置页可改，选 bypass 同样要两击确认） */
   defaultPermissionMode: PermissionModeSchema.catch(DEFAULT_SESSION_PERMISSION_MODE),
   /** 新建会话预选的引擎；省略 = Claude Code，或机器上第一个能用的 */
@@ -248,6 +253,7 @@ export function defaultPrefs(): Prefs {
     listGroupBy: 'workspace',
     listShowTemp: false,
     defaultModel: DEFAULT_SESSION_MODEL,
+    followMachineModel: true,
     defaultPermissionMode: DEFAULT_SESSION_PERMISSION_MODE,
     engineDefaults: {},
     sendKey: 'enter',

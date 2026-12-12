@@ -31,7 +31,7 @@ import { Sidebar } from '@/components/shell/Sidebar.tsx';
 import { useIsDesktop } from '@/components/shell/use-media-query.ts';
 import { useSessionListAutoRefresh } from '@/components/list/use-session-refresh.ts';
 import type { StatusFilter } from '@/components/list/filtering.ts';
-import { takeOver, useRuntime, useTrine } from './runtime.ts';
+import { takeOver, setNavigate, useRuntime, useTrine } from './runtime.ts';
 
 /** 从页遮罩：整页接管，不渲染外壳 */
 export function LeaderOverlay(): React.JSX.Element {
@@ -140,6 +140,21 @@ export function Layout(): React.JSX.Element {
   const paired = useTrine((s) => s.paired);
   const isDesktop = useIsDesktop();
   const location = useLocation();
+  // 站内深链的页内导航入口：PWA 启动参数在 runtime 里拿到路径后走这里换一屏，
+  // 不再 location.assign 整页重载。同时收 claude-float 自带 trine 窗口发的事件。
+  const navigate = useNavigate();
+  useEffect(() => {
+    setNavigate(navigate);
+    const onNavigate = (event: Event): void => {
+      const path = (event as CustomEvent<unknown>).detail;
+      if (typeof path === 'string' && path.startsWith('/')) navigate(path);
+    };
+    window.addEventListener('trine:navigate', onNavigate);
+    return () => {
+      setNavigate(null);
+      window.removeEventListener('trine:navigate', onNavigate);
+    };
+  }, [navigate]);
   // 侧栏机器过滤的选中态。放在外壳里而不是侧栏内部，是为了 2b 把列表页
   // 接上来之后两边能共享同一个过滤值（列表页选了机器，侧栏跟着变）。
   const [machineFilter, setMachineFilter] = useState<string | null>(null);

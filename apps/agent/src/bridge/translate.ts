@@ -478,7 +478,15 @@ function translateUser(
  *
  * 返回 undefined = 价目表里一个模型都没对上（比如全是 Anthropic 官方模型），
  * 调用方应回退 SDK 的 total_cost_usd。
+ *
+ * 累计值**不是单调的**：Claude Code 在 `/clear` 后会把 model_usage 清零重新累加。
+ * 这时若继续拿清零前的基线作差，增量会被 clamp 成 0，清空后的第一轮显示免费。
+ * 所以看到「当前累计比基线小」就按计数器已重置处理，这一轮从 0 起算。
  */
+function totalTokens(tokens: TokenCounts): number {
+  return tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite;
+}
+
 function pricedTurnCost(
   message: Extract<SDKMessage, { type: 'result' }>,
   ctx: TranslateContext,
@@ -506,21 +514,27 @@ function pricedTurnCost(
       cacheWrite: usage.cacheCreationInputTokens,
     };
     const prev = ctx.state.lastTokens[model] ?? ZERO_TOKENS;
+    // 累计总量变小 = 计数器被 /clear 重置（全 0 的崩溃 result 不算重置，
+    // 保留基线，避免下一次 resume 把整段历史重复计费）
+    const reset = totalTokens(current) > 0 && totalTokens(current) < totalTokens(prev);
+    const base = reset ? ZERO_TOKENS : prev;
     total += costOfTokens(
       {
-        input: Math.max(0, current.input - prev.input),
-        output: Math.max(0, current.output - prev.output),
-        cacheRead: Math.max(0, current.cacheRead - prev.cacheRead),
-        cacheWrite: Math.max(0, current.cacheWrite - prev.cacheWrite),
+        input: Math.max(0, current.input - base.input),
+        output: Math.max(0, current.output - base.output),
+        cacheRead: Math.max(0, current.cacheRead - base.cacheRead),
+        cacheWrite: Math.max(0, current.cacheWrite - base.cacheWrite),
       },
       ratesFor(entry, ctx.now, table),
     );
-    ctx.state.lastTokens[model] = {
-      input: Math.max(prev.input, current.input),
-      output: Math.max(prev.output, current.output),
-      cacheRead: Math.max(prev.cacheRead, current.cacheRead),
-      cacheWrite: Math.max(prev.cacheWrite, current.cacheWrite),
-    };
+    ctx.state.lastTokens[model] = reset
+      ? current
+      : {
+          input: Math.max(prev.input, current.input),
+          output: Math.max(prev.output, current.output),
+          cacheRead: Math.max(prev.cacheRead, current.cacheRead),
+          cacheWrite: Math.max(prev.cacheWrite, current.cacheWrite),
+        };
   }
   return matched ? total : undefined;
 }
@@ -536,6 +550,19 @@ function translateResult(
   // 恰恰是崩溃场景最需要这张完成卡，所以这里必须兜住。
   // 配了价目表且对上了模型：自己按 token 算（第三方模型 CC 会按 Anthropic
   // 价目高估数倍，见 pricing.ts）。否则保持原行为，用 SDK 的累计值作差。
+  //
+  // `/clear` 是显式重置点：SDK 文档写明它把 running total 清零。这条 result
+  // （num_turns=0、modelUsage 为空）到达时直接清基线，不依赖「累计变小」的
+  // 启发式——上下文很短时会话清空后的累计可能仍略高于清空前，单靠作差会少算。
+  if (
+    ctx.state.slashCommand === 'clear' &&
+    message.subtype === 'success' &&
+    safeCount(message.num_turns) === 0
+  ) {
+    ctx.state.lastTokens = {};
+    ctx.state.lastModelCostUsd = {};
+    ctx.state.lastCostUsd = 0;
+  }
   const priced = pricedTurnCost(message, ctx);
   let delta: number;
   if (priced !== undefined) {

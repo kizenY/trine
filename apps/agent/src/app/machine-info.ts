@@ -112,6 +112,7 @@ export function buildMachineInfo(input: {
   claudeLatest?: MachineClaudeLatest | undefined;
   files?: MachineFilesInfo | undefined;
   engines?: EngineSummary[] | undefined;
+  defaultModel?: string | undefined;
 }): MachineInfo {
   return {
     name: input.name,
@@ -127,6 +128,7 @@ export function buildMachineInfo(input: {
     ...(input.claudeLatest === undefined ? {} : { claudeLatest: input.claudeLatest }),
     ...(input.files === undefined ? {} : { files: input.files }),
     ...(input.engines === undefined ? {} : { engines: input.engines }),
+    ...(input.defaultModel === undefined ? {} : { defaultModel: input.defaultModel }),
     // 置顶工作区的手动顺序（cwd.pin.move、cwd 快照带 pinOrder）；web 按这一位判断，不按版本号
     // create：认识 cwd.prepare.request（新建会话前检查 / 创建工作目录）
     cwd: { pinOrder: true, create: true },

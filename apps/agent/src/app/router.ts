@@ -125,6 +125,7 @@ import {
 } from '../bridge/history.ts';
 import { finishedSubagents, readSubagentTranscript } from '../bridge/subagent-history.ts';
 import { readTranscriptOrigins, type TranscriptOrigins } from '../bridge/task-notification.ts';
+import { readTranscriptSettings } from '../bridge/transcript-settings.ts';
 
 /** 默认的来源信息读取：主转录的 origin / 附件通知 + 子转录 meta.json 的 finished */
 async function readRealOrigins(sessionId: string, options: { cwd?: string | undefined }): Promise<TranscriptOrigins | undefined> {
@@ -366,6 +367,11 @@ export interface RouterDeps {
    * 缺省：getSessionMessagesFn 是真实现时读本机文件；注入了假转录（测试）时不读，按结构校验
    */
   readTranscriptOriginsFn?: typeof readTranscriptOrigins;
+  /**
+   * 从本机转录恢复会话设置（state.json 丢失 / 损坏后的兜底，见
+   * transcript-settings.ts）。测试注入假实现；缺省读本机文件。
+   */
+  readTranscriptSettingsFn?: typeof readTranscriptSettings;
   /**
    * 斜杠命令探测（session.commands.request，见 commands-probe.ts）。
    * 缺省 = 不探测、一律回空数组（测试 / 无 claude 场景）
@@ -1537,20 +1543,54 @@ export class Router {
   async #lookupParams(sessionId: string): Promise<SessionParams | undefined> {
     const local = this.#deps.state.sessionParams(sessionId);
     if (local !== undefined) return local;
+    // state 里没有：后两级都拿不到 permissionMode / effort 的可靠值
+    // （manager 的缓存对没跑过的会话就是 'default'，listSessions 不带 effort）。
+    // 转录是这两项的唯一旁证——state.json 损坏后全靠它把设置找回来。
     const meta = this.#deps.manager.metaOf(sessionId);
     if (meta !== undefined) {
       const fallbackModel = meta.engine === undefined ? this.#deps.defaultModel : (this.#engines.get(meta.engine)?.defaultModel ?? '');
-      return {
+      return this.#withTranscriptSettings(sessionId, {
         cwd: meta.cwd,
         model: meta.model || fallbackModel,
         permissionMode: meta.permissionMode,
         ...(meta.engine === undefined ? {} : { engine: meta.engine }),
         ...(meta.engineMode === undefined ? {} : { engineMode: meta.engineMode }),
         ...(meta.effort === undefined ? {} : { effort: meta.effort }),
-      };
+      });
     }
-    const listed = await this.#listAll();
-    return listed.get(sessionId)?.params;
+    const listed = (await this.#listAll()).get(sessionId)?.params;
+    return listed === undefined ? undefined : this.#withTranscriptSettings(sessionId, listed);
+  }
+
+  /**
+   * state.json 里没有这个会话时，用本机转录兜底恢复 permissionMode / effort。
+   *
+   * 只对 Claude 会话做（转录格式是 Claude Code 的；其他引擎的会话参数归各引擎）。
+   * 读不到 / 超上限 → 原样返回，绝不因为兜底失败而拒绝 resume。
+   *
+   * **bypassPermissions 只在本次启动已知状态损坏时才恢复**（见
+   * `AgentState.recoveredFromCorruption`）：正常状态下只是「没见过」的外部会话，
+   * 不能凭一份旧转录就绕过两击确认自动全放行；default / acceptEdits / plan
+   * 恢复错也只是多问一次，可以放心兜。
+   */
+  async #withTranscriptSettings(sessionId: string, params: SessionParams): Promise<SessionParams> {
+    if (params.engine !== undefined) return params;
+    // 与 #readOrigins 同一取向：注入了假转录（测试）时不读真文件
+    const read =
+      this.#deps.readTranscriptSettingsFn ??
+      (this.#deps.getSessionMessagesFn === undefined ? readTranscriptSettings : undefined);
+    if (read === undefined) return params;
+    const settings = await read(sessionId, { cwd: params.cwd }).catch(() => undefined);
+    if (settings === undefined) return params;
+    const mode =
+      settings.permissionMode === 'bypassPermissions' && !this.#deps.state.recoveredFromCorruption
+        ? undefined
+        : settings.permissionMode;
+    return {
+      ...params,
+      ...(mode === undefined ? {} : { permissionMode: mode }),
+      ...(settings.effort === undefined ? {} : { effort: settings.effort }),
+    };
   }
 
   /**

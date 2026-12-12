@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from '../bridge/emitter.ts';
@@ -103,7 +103,7 @@ describe('AgentState · 恢复', () => {
     expect(logs.some((l) => l.includes('另一台机器'))).toBe(true);
   });
 
-  test('文件损坏 → 当作空 + warn，且不阻止后续落盘', async () => {
+  test('文件损坏 → 当作空 + warn，且不阻止后续落盘；坏文件另存现场', async () => {
     await writeFile(path, '{ not json');
     const state = await load();
     expect(state.outSeqForRestore()).toEqual({});
@@ -111,6 +111,63 @@ describe('AgentState · 恢复', () => {
     state.noteOutSeq('s1', 1);
     await state.flush();
     expect((await readJson())['v']).toBe(1);
+    const files = await readdir(dir);
+    expect(files.some((f) => f.startsWith('state.json.corrupt-'))).toBe(true);
+  });
+
+  test('主文件被删除 = 主动重置：备份一并清掉，不被旧状态复活', async () => {
+    const first = await load();
+    first.rememberSession('s1', { cwd: '/p', model: 'm', permissionMode: 'bypassPermissions' });
+    await first.flush();
+    expect((await stat(`${path}.bak`)).isFile()).toBe(true);
+    await rm(path);
+    const reset = await load();
+    expect(reset.sessionParams('s1')).toBeUndefined();
+    expect(reset.outSeqForRestore()).toEqual({});
+    expect(reset.recoveredFromCorruption).toBe(false);
+    await expect(stat(`${path}.bak`)).rejects.toThrow();
+  });
+
+  test('主文件损坏 → 从 .bak 恢复会话设置并写回主文件', async () => {
+    const first = await load();
+    first.rememberSession('s1', { cwd: '/p', model: 'm', permissionMode: 'bypassPermissions', effort: 'high' });
+    first.noteOutSeq('s1', 9);
+    await first.flush();
+    expect((await readJson())['sessions']).toEqual({
+      s1: { cwd: '/p', model: 'm', permissionMode: 'bypassPermissions', effort: 'high' },
+    });
+    // 模拟崩溃/外部写坏主文件；备份是上一次参数变化时的完整快照
+    await writeFile(path, '{"v":1,  "machineId": ');
+    const recovered = await load();
+    expect(logs.some((l) => l.includes('已从备份'))).toBe(true);
+    expect(recovered.recoveredFromCorruption).toBe(true);
+    expect(recovered.sessionParams('s1')).toMatchObject({
+      cwd: '/p',
+      permissionMode: 'bypassPermissions',
+      effort: 'high',
+    });
+    // 恢复后主文件立刻可读（不必等下一次 flush）
+    expect((await readJson())['sessions']).toMatchObject({ s1: { permissionMode: 'bypassPermissions' } });
+  });
+
+  test('.bak 只在会话参数变化时刷新，outSeq 的密集写入不牵动它', async () => {
+    const first = await load();
+    first.rememberSession('s1', { cwd: '/p', model: 'm', permissionMode: 'default' });
+    await first.flush();
+    const backupPath = `${path}.bak`;
+    expect(JSON.parse(await readFile(backupPath, 'utf8'))['sessions']).toMatchObject({
+      s1: { permissionMode: 'default' },
+    });
+    first.noteOutSeq('s1', 123);
+    await first.flush();
+    // 备份保持上一次参数快照；主文件已带上新 seq
+    expect(JSON.parse(await readFile(backupPath, 'utf8'))['outSeq']).toEqual({});
+    expect((await readJson())['outSeq']).toEqual({ s1: 123 });
+    first.updateSession('s1', { permissionMode: 'plan' });
+    await first.flush();
+    expect(JSON.parse(await readFile(backupPath, 'utf8'))['sessions']).toMatchObject({
+      s1: { permissionMode: 'plan' },
+    });
   });
 
   test('schema 不符（负数 seq）→ 当作空', async () => {

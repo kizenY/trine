@@ -2,7 +2,7 @@
  * 扩展的 React 胶水：目录、读取（含订阅续租）、动作执行、全局弹窗（确认 / 关联选择器）的状态。
  * 规则在 lib/ext-model.ts；这里只管 client 引用、页面可见性与组件生命周期。
  */
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import type { ExtCatalogItem, ExtFeature, ExtFilesOpenEffect, ExtLocalEffect, ExtPlan, ExtPoint, ExtRecord } from '@trine/core';
@@ -356,9 +356,18 @@ export function useExtAction(): (action: { local?: readonly ExtLocalEffect[]; to
   const client = useClient();
   const navigate = useNavigate();
 
-  const model = useTrine((s) => s.prefs.defaultModel);
+  const defaultModel = useTrine((s) => s.prefs.defaultModel);
+  const followMachineModel = useTrine((s) => s.prefs.followMachineModel);
+  const machines = useTrine((s) => s.machines);
   const permissionMode = useTrine((s) => s.prefs.defaultPermissionMode);
-  const newSession = useMemo(() => ({ model, permissionMode }), [model, permissionMode]);
+  // 扩展发起的新会话同样遵守「跟随机器默认」；机器没上报（旧 agent）时退回本地设置
+  const modelFor = useCallback(
+    (machineId: string) => {
+      const machineDefault = machines[machineId]?.info?.defaultModel;
+      return followMachineModel && machineDefault !== undefined ? machineDefault : defaultModel;
+    },
+    [machines, followMachineModel, defaultModel],
+  );
 
   return useCallback(
     async (action, ctx) => {
@@ -396,7 +405,7 @@ export function useExtAction(): (action: { local?: readonly ExtLocalEffect[]; to
       if (action.token === undefined) return;
       const outcome = await runTokenAction(action.token, {
         uuid: () => crypto.randomUUID(),
-        newSessionDefaults: () => newSession,
+        newSessionDefaults: () => ({ model: modelFor(ctx.machineId), permissionMode }),
         confirm: (plan) => requestConfirm(plan, ctx.machineId),
         prepare: (token, invocationId, ns) =>
           client.extRequest(
@@ -444,7 +453,7 @@ export function useExtAction(): (action: { local?: readonly ExtLocalEffect[]; to
         else toast.success('新会话已建好', { action: { label: '打开', onClick: () => navigate(path) } });
       }
     },
-    [client, navigate, newSession],
+    [client, navigate, modelFor, permissionMode],
   );
 }
 

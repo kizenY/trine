@@ -871,6 +871,7 @@ export class AgentApp {
         ...(this.#codex === undefined ? [] : [this.#codexSummary(this.#codex)]),
         ...(this.#gemini === undefined ? [] : [this.#geminiSummary(this.#gemini)]),
       ],
+      defaultModel: this.defaultModel,
     });
   }
 

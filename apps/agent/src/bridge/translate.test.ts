@@ -871,4 +871,40 @@ describe('translateMessage · result 成本（价目表模式）', () => {
     );
     expect((next[0] as { costUsd: number }).costUsd).toBeCloseTo(0.03, 10);
   });
+
+  test('累计值倒退（计数器被重置）时本轮从 0 起算，不再 clamp 成 0', () => {
+    const state = createTranslateState(0);
+    translateMessage(result({ 'deepseek-flash': usage({ inputTokens: 1_000_000 }) }, 1), {
+      now: atPeak,
+      state,
+      pricing,
+    });
+    // 清空后的请求：累计只剩 2 万 input，比清空前小
+    const out = translateMessage(result({ 'deepseek-flash': usage({ inputTokens: 20_000 }) }, 1.1), {
+      now: atPeak,
+      state,
+      pricing,
+    });
+    expect((out[0] as { costUsd: number }).costUsd).toBeCloseTo((20_000 * 0.3) / 1_000_000, 10);
+  });
+
+  test('/clear 的 result 显式清空基线（新累计比旧的大也不会少算）', () => {
+    const state = createTranslateState(0);
+    translateMessage(result({ 'deepseek-flash': usage({ inputTokens: 10_000 }) }, 0.001), {
+      now: atPeak,
+      state,
+      pricing,
+    });
+    // /clear 命令本身：num_turns=0、modelUsage 为空
+    state.slashCommand = 'clear';
+    const clear = { ...(result({}, 0) as Record<string, unknown>), num_turns: 0 } as unknown as SDKMessage;
+    translateMessage(clear, { now: atPeak, state, pricing });
+    // 清空后第一轮：新会话上下文 2 万 input（恰好比清空前的累计大）
+    state.slashCommand = undefined;
+    const next = translateMessage(
+      result({ 'deepseek-flash': usage({ inputTokens: 20_000 }) }, 0.003),
+      { now: atPeak, state, pricing },
+    );
+    expect((next[0] as { costUsd: number }).costUsd).toBeCloseTo((20_000 * 0.3) / 1_000_000, 10);
+  });
 });

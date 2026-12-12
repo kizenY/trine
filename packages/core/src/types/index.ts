@@ -672,6 +672,11 @@ export const MachineInfoSchema = z.object({
   /** 机器上的引擎（multi-engine 新增，可选；agent ≥ 0.21.0）。缺失 = 旧 agent，只有 Claude Code */
   engines: z.array(EngineSummarySchema).max(16).optional(),
   /**
+   * Claude Code 的默认模型（TRINE_DEFAULT_MODEL；可选）。web 的「跟随机器默认」用它预选新会话，
+   * 换模型时只需改机器配置，不必逐台设备的设置页再改一次。缺失 = 旧 agent，沿用本地 prefs
+   */
+  defaultModel: z.string().min(1).optional(),
+  /**
    * 工作目录能力（pin-order 新增，可选）。`pinOrder: true` = 认识 `cwd.pin.move`、cwd 快照带
    * `pinOrder`；缺失 = 旧 agent，client 只按置顶时间排、不显示重排入口。`create: true`（cwd-create，
    * agent ≥ 0.27.0）= 认识 `cwd.prepare.request`；缺失 = client 不预检 cwd，新建会话照旧

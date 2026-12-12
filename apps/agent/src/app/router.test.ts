@@ -258,8 +258,19 @@ async function makeHarness(options: {
   codexEngine?: RouterCodexEngine;
   /** 原始转录的来源信息；省略 = 不注入（注入了假转录时 router 不读真文件） */
   readTranscriptOriginsFn?: RouterDeps['readTranscriptOriginsFn'];
+  /**
+   * 转录里的会话设置（state 缺失时的兜底）。测试默认回 undefined 并记账，
+   * 绝不读真实 ~/.claude（与 getSessionMessagesFn 的假实现同一取向）。
+   */
+  transcriptSettings?: (
+    sessionId: string,
+    cwd?: string | undefined,
+  ) => Awaited<ReturnType<NonNullable<RouterDeps['readTranscriptSettingsFn']>>>;
+  /** 启动前把 state.json 写成坏 JSON（模拟损坏恢复，AgentState.recoveredFromCorruption = true） */
+  corruptState?: boolean;
 } = {}) {
   const probeCalls: string[] = [];
+  const settingsCalls: { sessionId: string; cwd: string | undefined }[] = [];
   const historyCalls: { sessionId: string; dir: string | undefined }[] = [];
   const subagentCalls: { sessionId: string; toolUseId: string; cwd: string | undefined }[] = [];
   const events: OutboundEvent[] = [];
@@ -297,7 +308,9 @@ async function makeHarness(options: {
       return fake as unknown as ClaudeSession;
     },
   });
-  const state = await AgentState.load({ path: join(dir, 'state.json'), machineId: 'mbp', debounceMs: 5 });
+  const statePath = join(dir, 'state.json');
+  if (options.corruptState === true) writeFileSync(statePath, '{ 坏掉的状态');
+  const state = await AgentState.load({ path: statePath, machineId: 'mbp', debounceMs: 5 });
   const cwdStore = await CwdStore.load(join(dir, 'cwd.json'), { defaultCwd: '/home/u' });
   const capabilities = new CapabilitiesCache();
   const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
@@ -360,6 +373,11 @@ async function makeHarness(options: {
       return options.subagentTranscripts?.[`${sessionId}/${toolUseId}`] ?? [];
     },
     ...(options.readTranscriptOriginsFn === undefined ? {} : { readTranscriptOriginsFn: options.readTranscriptOriginsFn }),
+    // 恒定注入：默认回 undefined，测试永不读真实 ~/.claude
+    readTranscriptSettingsFn: (async (sessionId: string, opts?: { cwd?: string }) => {
+      settingsCalls.push({ sessionId, cwd: opts?.cwd });
+      return options.transcriptSettings?.(sessionId, opts?.cwd);
+    }) as RouterDeps['readTranscriptSettingsFn'],
     ...(options.attachments === undefined ? {} : { attachments: options.attachments }),
     ...(options.files === undefined ? {} : { files: options.files }),
     ...(options.cwdPreparer === undefined ? {} : { cwdPreparer: options.cwdPreparer }),
@@ -392,6 +410,7 @@ async function makeHarness(options: {
     timers,
     renames,
     byType,
+    settingsCalls,
     historyCalls,
     subagentCalls,
     probeCalls,
@@ -474,6 +493,70 @@ describe('Router · resolveSession', () => {
     h.advance(6_000);
     await h.router.handle({ type: 'input.send', ...c2a('nope2'), clientMsgId: 'c3', text: 'x' }, phone);
     expect(h.listCalls).toBe(2);
+  });
+
+  test('state 损坏（已知丢失）→ 从转录恢复 permissionMode / effort，落盘并广播', async () => {
+    const h = await makeHarness({
+      corruptState: true,
+      listed: [listed('old', '/proj')],
+      transcriptSettings: () => ({ permissionMode: 'bypassPermissions', effort: 'high' }),
+    });
+    await h.router.handle({ type: 'input.send', ...c2a('old'), clientMsgId: 'c1', text: 'hi' }, phone);
+    expect(h.created[0]!.args).toMatchObject({
+      sessionId: 'old',
+      cwd: '/proj',
+      model: 'default-model',
+      permissionMode: 'bypassPermissions',
+      effort: 'high',
+      resume: true,
+    });
+    // 恢复出来的值写回 state.json：下一次 resume / 各端列表都以它为准
+    expect(h.state.sessionParams('old')).toMatchObject({
+      permissionMode: 'bypassPermissions',
+      effort: 'high',
+    });
+    expect(h.settingsCalls).toEqual([{ sessionId: 'old', cwd: '/proj' }]);
+    // resume 时 manager 广播的 session.updated 必须带上恢复后的值
+    const updated = h.byType('session.updated') as { session: { sessionId: string; permissionMode: string; effort?: string } }[];
+    expect(updated.at(-1)?.session).toMatchObject({
+      sessionId: 'old',
+      permissionMode: 'bypassPermissions',
+      effort: 'high',
+    });
+  });
+
+  test('state 里有参数 → 不去读转录', async () => {
+    const h = await makeHarness();
+    h.state.rememberSession('s1', params);
+    await h.router.handle({ type: 'input.send', ...c2a('s1'), clientMsgId: 'c1', text: 'hi' }, phone);
+    expect(h.settingsCalls).toEqual([]);
+    expect(h.created[0]!.args).toMatchObject({ permissionMode: 'default' });
+  });
+
+  test('未经损坏的「外部会话」：转录只恢复安全档，不自动恢复 bypass', async () => {
+    const h = await makeHarness({
+      listed: [listed('ext', '/proj')],
+      transcriptSettings: () => ({ permissionMode: 'bypassPermissions', effort: 'high' }),
+    });
+    await h.router.handle({ type: 'input.send', ...c2a('ext'), clientMsgId: 'c1', text: 'hi' }, phone);
+    expect(h.created[0]!.args).toMatchObject({ permissionMode: 'default', effort: 'high' });
+    expect(h.state.sessionParams('ext')).toMatchObject({ permissionMode: 'default', effort: 'high' });
+  });
+
+  test('未经损坏的「外部会话」：acceptEdits / plan 照常从转录恢复', async () => {
+    const h = await makeHarness({
+      listed: [listed('ext', '/proj')],
+      transcriptSettings: () => ({ permissionMode: 'acceptEdits' }),
+    });
+    await h.router.handle({ type: 'input.send', ...c2a('ext'), clientMsgId: 'c1', text: 'hi' }, phone);
+    expect(h.created[0]!.args).toMatchObject({ permissionMode: 'acceptEdits' });
+  });
+
+  test('转录里没有设置 → 保留 listSessions 的默认值，不抛', async () => {
+    const h = await makeHarness({ listed: [listed('old', '/proj')] });
+    await h.router.handle({ type: 'input.send', ...c2a('old'), clientMsgId: 'c1', text: 'hi' }, phone);
+    expect(h.created[0]!.args).toMatchObject({ permissionMode: 'default' });
+    expect('effort' in h.created[0]!.args).toBe(false);
   });
 
   test('哪都找不到 → 机器级 error.fatal(config)，不为该 sid 开 seq 流', async () => {
