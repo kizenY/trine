@@ -47,7 +47,8 @@ function readEndpoint(): Endpoint | undefined {
     return undefined;
   }
   const baseUrl = env.ANTHROPIC_BASE_URL?.trim();
-  const token = env.ANTHROPIC_AUTH_TOKEN?.trim() ?? env.ANTHROPIC_API_KEY?.trim();
+  // 用 || 而不是 ??：AUTH_TOKEN 是空串 / 纯空白时要回退到 API_KEY
+  const token = env.ANTHROPIC_AUTH_TOKEN?.trim() || env.ANTHROPIC_API_KEY?.trim();
   if (baseUrl === undefined || baseUrl === '' || token === undefined || token === '') return undefined;
   return {
     baseUrl: baseUrl.replace(/\/+$/, ''),

@@ -160,6 +160,17 @@ export class SessionFlagsStore implements SessionFlags {
     });
   }
 
+  /** 用户改过名后清掉 trine 生成的标题，别让后续广播再盖回去 */
+  clearAutoTitle(sessionId: string): Promise<void> {
+    const previous = own(this.#data.autoTitles, sessionId);
+    if (previous === undefined) return this.#settled();
+    delete this.#data.autoTitles[sessionId];
+    return this.#persistOrRevert(() => {
+      if (own(this.#data.autoTitles, sessionId) !== undefined) return;
+      put(this.#data.autoTitles, sessionId, previous);
+    });
+  }
+
   isDeleted(sessionId: string): boolean {
     return own(this.#data.deleted, sessionId) !== undefined;
   }

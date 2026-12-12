@@ -368,6 +368,7 @@ export class AgentApp {
       ...(priceTable === undefined ? {} : { priceTable }),
       ...(config.maxSessions === undefined ? {} : { maxConcurrent: config.maxSessions }),
       ...(config.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: config.idleTimeoutMs }),
+      autoTitle: config.autoTitle,
       ...(deps.listSessionsFn === undefined ? {} : { listSessionsFn: deps.listSessionsFn }),
       ...(deps.getSessionInfoFn === undefined ? {} : { getSessionInfoFn: deps.getSessionInfoFn }),
       ...(deps.renameSessionFn === undefined ? {} : { renameSessionFn: deps.renameSessionFn }),

@@ -156,6 +156,8 @@ export class SessionMutations {
       // 已写进转录：旧的 pendingTitle 不能再盖在上面（decorate 里它优先）
       if (written) await flags.clearPendingTitle(sessionId).catch(() => {});
     }
+    // 用户显式改名：trine 生成的主题标题作废，否则后续状态广播又被它盖回去
+    await flags.clearAutoTitle(sessionId).catch(() => {});
     manager.updateMeta(sessionId, { title });
     await this.#broadcastUpdated(sessionId);
     return OK;

@@ -3,7 +3,7 @@
  *
  * 用假的 ClaudeSession 工厂注入，避免起真子进程——这些逻辑本身与 SDK 无关。
  */
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { describe, expect, test } from 'bun:test';
 import type { SessionMeta } from '@trine/core';
 import type { listSessions } from '@anthropic-ai/claude-agent-sdk';
 import { EventEmitter } from './emitter.ts';
@@ -47,7 +47,9 @@ function makeHarness(options?: {
   /** 覆盖默认的 getSessionInfo（默认按 sessions 查） */
   getSessionInfo?: (sessionId: string) => Promise<unknown>;
   titleRetryMs?: number;
-  /** 覆盖默认的自动起名（默认会打真模型） */
+  /** 自动起名开关（默认关，与生产默认一致） */
+  autoTitle?: boolean;
+  /** 覆盖默认的自动起名；不注入而开了 autoTitle 时直接抛错，避免打真模型 */
   generateTitleFn?: (firstPrompt: string) => Promise<string | undefined>;
 }) {
   const events: OutboundEvent[] = [];
@@ -65,7 +67,12 @@ function makeHarness(options?: {
     getSessionInfoFn: (options?.getSessionInfo ??
       (async (sid: string) => options?.sessions?.find((s) => s.sessionId === sid))) as never,
     ...(options?.titleRetryMs === undefined ? {} : { titleRetryMs: options.titleRetryMs }),
-    ...(options?.generateTitleFn === undefined ? {} : { generateTitleFn: options.generateTitleFn }),
+    ...(options?.autoTitle === undefined ? {} : { autoTitle: options.autoTitle }),
+    generateTitleFn:
+      options?.generateTitleFn ??
+      (async () => {
+        throw new Error('manager.test：开了 autoTitle 就必须注入 generateTitleFn');
+      }),
     renameSessionFn: (async () => {}) as never,
     deleteSessionFn: (async () => {}) as never,
     ...(options?.flags === undefined ? {} : { flags: options.flags }),
@@ -1122,12 +1129,6 @@ describe('SessionManager · 其他引擎的会话', () => {
 // ---------------------------------------------------------------------------
 
 describe('SessionManager · 自动标题重试与补名', () => {
-  beforeAll(() => {
-    process.env.TRINE_AUTO_TITLE = 'on';
-  });
-  afterAll(() => {
-    delete process.env.TRINE_AUTO_TITLE;
-  });
   const runtimeOf = (fake: FakeSession, state: string, firstPrompt?: string) => ({
     sessionId: fake.sessionId,
     state,
@@ -1146,6 +1147,7 @@ describe('SessionManager · 自动标题重试与补名', () => {
     const { manager, created } = makeHarness({
       flags: f.flags,
       now: () => now,
+      autoTitle: true,
       generateTitleFn: async () => {
         calls++;
         return calls === 1 ? undefined : '电脑死机原因排查';
@@ -1172,6 +1174,29 @@ describe('SessionManager · 自动标题重试与补名', () => {
     expect(f.autoTitles.get('s1')).toBe('电脑死机原因排查');
   });
 
+  test('起名期间用户改了名：生成结果作废，不盖掉正式标题', async () => {
+    const f = fakeFlags();
+    let release!: (title: string) => void;
+    const gate = new Promise<string>((resolve) => {
+      release = resolve;
+    });
+    const { manager, created } = makeHarness({
+      flags: f.flags,
+      autoTitle: true,
+      generateTitleFn: () => gate,
+    });
+    manager.acquire({ sessionId: 's1', ...base });
+    created[0]!.args.onMeta?.(runtimeOf(created[0]!, 'running', '刚刚这台电脑死机了') as never);
+    created[0]!.args.onMeta?.(runtimeOf(created[0]!, 'idle') as never);
+    await Bun.sleep(0); // 起名请求已发出，正等模型
+    manager.updateMeta('s1', { title: '用户改的名' });
+    release('自动生成的标题');
+    await Bun.sleep(0);
+    await Bun.sleep(0);
+    expect(manager.metaOf('s1')?.title).toBe('用户改的名');
+    expect(f.autoTitles.get('s1')).toBeUndefined();
+  });
+
   test('列会话时给停在首条消息的历史会话补名（每次最多 2 个）', async () => {
     const f = fakeFlags();
     const asked: string[] = [];
@@ -1185,6 +1210,7 @@ describe('SessionManager · 自动标题重试与补名', () => {
     const sessions = [info('a1', '第一个会话的首条消息'), info('b2', '第二个会话的首条消息'), info('c3', '第三个会话的首条消息')];
     const { manager } = makeHarness({
       flags: f.flags,
+      autoTitle: true,
       sessions: sessions as never,
       getSessionInfo: async (sid) => sessions.find((s) => s.sessionId === sid),
       generateTitleFn: async (firstPrompt) => {
@@ -1205,6 +1231,7 @@ describe('SessionManager · 自动标题重试与补名', () => {
     const sessions = [{ sessionId: 'x', customTitle: '我自己起的名字', firstPrompt: '首条消息', lastModified: 1, cwd: '/tmp' }];
     const { manager } = makeHarness({
       flags: f.flags,
+      autoTitle: true,
       sessions: sessions as never,
       getSessionInfo: async () => sessions[0],
       generateTitleFn: async () => {
@@ -1216,40 +1243,5 @@ describe('SessionManager · 自动标题重试与补名', () => {
     await Bun.sleep(0);
     expect(calls).toBe(0);
     expect(f.autoTitles.size).toBe(0);
-  });
-});
-
-describe('SessionManager · 启动全量补名', () => {
-  beforeAll(() => {
-    process.env.TRINE_AUTO_TITLE = 'on';
-  });
-  afterAll(() => {
-    delete process.env.TRINE_AUTO_TITLE;
-  });
-  test('backfillAllTitles 一次给超过「每次列会话 2 个」的存量会话补名', async () => {
-    const f = fakeFlags();
-    const asked: string[] = [];
-    const info = (i: number) => ({
-      sessionId: `s${i}`,
-      summary: `第 ${i} 个会话的首条消息`,
-      firstPrompt: `第 ${i} 个会话的首条消息`,
-      lastModified: i,
-      cwd: '/tmp',
-    });
-    const sessions = [1, 2, 3, 4, 5].map(info);
-    const { manager } = makeHarness({
-      flags: f.flags,
-      sessions: sessions as never,
-      getSessionInfo: async (sid) => sessions.find((s) => s.sessionId === sid),
-      generateTitleFn: async (firstPrompt) => {
-        asked.push(firstPrompt);
-        return `主题-${asked.length}`;
-      },
-    });
-
-    await manager.backfillAllTitles();
-    await Bun.sleep(0);
-    expect(f.autoTitles.size).toBe(5);
-    expect(asked).toHaveLength(5);
   });
 });

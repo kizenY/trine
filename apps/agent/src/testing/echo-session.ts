@@ -282,6 +282,7 @@ export async function startEchoAgent(
     defaultModel: options.defaultModel ?? 'test-model',
     maxSessions: undefined,
     idleTimeoutMs: undefined,
+    autoTitle: false,
     claudeBin: undefined,
     filesEnabled: options.filesEnabled ?? true,
     filesAllow: options.filesAllow ?? [],

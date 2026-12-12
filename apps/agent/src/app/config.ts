@@ -6,7 +6,7 @@
  * 常用的开关（--pair / --server / --home / --name / --claude-bin），其余走 env。
  */
 import { assertEnrollmentUrl, httpBase } from '@trine/core/net';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { Subcommand } from '../control/commands.ts';
@@ -27,6 +27,8 @@ export interface AgentConfig {
   maxSessions: number | undefined;
   /** 空闲回收阈值；undefined = SessionManager 默认 */
   idleTimeoutMs: number | undefined;
+  /** 会话自动起主题标题（env `TRINE_AUTO_TITLE=on`，默认关） */
+  autoTitle: boolean;
   /**
    * 会话 / 版本探测 / 远程更新用的 claude 可执行文件；undefined = 按 PATH 找
    * `claude`，再找不到回退 SDK 内置（见 claude-cli.ts）
@@ -148,7 +150,8 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
     --text-file PATH  从 UTF-8 文件读消息内容（优先于 --text，中文/长文本推荐）
   selfcheck       加载全部代码后退出（重启预检用）
 
-env：TRINE_DEFAULT_MODEL  TRINE_MAX_SESSIONS  TRINE_IDLE_TIMEOUT_MS  TRINE_AUTO_TITLE=on（默认关；开=自动给会话起主题标题）
+env：TRINE_DEFAULT_MODEL  TRINE_MAX_SESSIONS  TRINE_IDLE_TIMEOUT_MS  TRINE_AUTO_TITLE=on（默认关；开=自动给会话起主题标题：
+    读取 ~/.claude/settings.json 的 env（ANTHROPIC_BASE_URL / token / haiku 模型），把首条消息最多 1200 字发到该端点）
      TRINE_FILES=off（关闭文件查看）  TRINE_FILES_ALLOW=DIR[:DIR...]（会话目录之外允许查看的目录；也可在浏览器里信任，存 files.json）
      TRINE_ENGINES=claude,codex（只启用列出的引擎；默认 claude,codex,gemini）
      TRINE_CODEX_BIN=PATH  TRINE_GEMINI_BIN=PATH（Gemini 引擎用的 agy，默认 PATH 上的 agy）`;
@@ -306,18 +309,23 @@ export function parseSubcommand(
       let text = sessionFlags.text;
       const textFile = sessionFlags['text-file'];
       if (textFile !== undefined) {
+        const path = resolve(textFile);
         try {
-          text = readFileSync(resolve(textFile), 'utf8');
+          // 先看大小再读：别把一个几百 MB 的文件整个读进内存才发现超限
+          if (statSync(path).size > 48 * 1024) throw new ConfigError('消息太长：session send 上限 48KB');
+          text = readFileSync(path, 'utf8');
         } catch (err) {
+          if (err instanceof ConfigError) throw err;
           throw new ConfigError(`读不了 --text-file：${(err as Error).message}`);
         }
       }
-      const trimmed = text?.trim();
-      if (trimmed === undefined || trimmed === '') {
+      // 只去掉结尾空白（消息开头的缩进是有意义的）；空判断仍按 trim
+      const message = text?.replace(/\s+$/u, '');
+      if (message === undefined || message.trim() === '') {
         throw new ConfigError('session send 需要 --text TEXT 或 --text-file PATH');
       }
-      if (trimmed.length > 48 * 1024) throw new ConfigError('消息太长：session send 上限 48KB');
-      command = { name: 'session.send', sessionId, text: trimmed };
+      if (message.length > 48 * 1024) throw new ConfigError('消息太长：session send 上限 48KB');
+      command = { name: 'session.send', sessionId, text: message };
     }
   }
   if (command === undefined) {
@@ -380,6 +388,7 @@ export function loadAgentConfig(
     defaultModel: nonEmpty(env['TRINE_DEFAULT_MODEL']) ?? DEFAULT_MODEL,
     maxSessions: envInt(env, 'TRINE_MAX_SESSIONS'),
     idleTimeoutMs: envInt(env, 'TRINE_IDLE_TIMEOUT_MS'),
+    autoTitle: (env['TRINE_AUTO_TITLE'] ?? '').trim().toLowerCase() === 'on',
     claudeBin,
     filesEnabled: !['off', '0', 'false', 'no'].includes((env['TRINE_FILES'] ?? '').trim().toLowerCase()),
     filesAllow: parseFilesAllow(env['TRINE_FILES_ALLOW']),

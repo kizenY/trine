@@ -135,6 +135,11 @@ export interface SessionManagerOptions {
   now?: () => number;
   /** 注入 SDK listSessions，测试用 */
   listSessionsFn?: typeof listSessions;
+  /**
+   * 自动给会话起主题标题；默认关（opt-in）。开关由 app 从配置传入，manager
+   * 不读 process.env——否则在 trine 会话里跑测试会带着真实 token 去打模型。
+   */
+  autoTitle?: boolean;
   /** 注入自动起名（auto-title.ts），测试用——不给就真的打模型 */
   generateTitleFn?: (firstPrompt: string) => Promise<string | undefined>;
   /** 注入 SDK getSessionInfo / renameSession / deleteSession，测试用（绝不能碰真 ~/.claude） */
@@ -280,6 +285,7 @@ export class SessionManager {
   /** 已探明是非交互出身的 sessionId（出身不变，只增不减） */
   readonly #headless = new Set<string>();
   readonly #titleRetryMs: number;
+  readonly #autoTitle: boolean;
   /**
    * 转录里已有正式标题（SDK 的 customTitle：/rename 或 Claude Code 自动生成的 aiTitle）
    * 的 Claude 会话：轮末不再去查（见 #refreshTitle）
@@ -296,6 +302,11 @@ export class SessionManager {
   readonly #autoTitleAttempts = new Map<string, { at: number; n: number }>();
   /** 正在起名的会话（避免列表补名与轮末触发同时打两次） */
   readonly #autoTitleInFlight = new Set<string>();
+  /**
+   * 用户显式改名的代次：起名请求返回时若代次变了，说明期间用户改了名，
+   * 生成结果直接丢弃（评审：自动标题不能盖掉改名）。
+   */
+  readonly #titleEpoch = new Map<string, number>();
   /** 自动起名实现（测试注入，默认走 auto-title.ts） */
   readonly #generateTitle: (firstPrompt: string) => Promise<string | undefined>;
 
@@ -331,6 +342,7 @@ export class SessionManager {
     this.#headlessProbe = options.headlessProbe;
     this.#onRateLimits = options.onRateLimits;
     this.#titleRetryMs = options.titleRetryMs ?? DEFAULT_TITLE_RETRY_MS;
+    this.#autoTitle = options.autoTitle === true;
     this.#generateTitle = options.generateTitleFn ?? generateSessionTitle;
     this.#external?.onTitle?.((sessionId, title) => this.#applyEngineTitle(sessionId, title));
     this.#createSession =
@@ -751,6 +763,8 @@ export class SessionManager {
     const current = this.#meta.get(sessionId);
     if (current === undefined) return undefined;
     const next = { ...current, ...patch, sessionId };
+    // 显式改名：起名请求若还在路上，回来时按代次丢弃结果（见 #titleEpoch）
+    if (patch.title !== undefined) this.#titleEpoch.set(sessionId, (this.#titleEpoch.get(sessionId) ?? 0) + 1);
     this.#meta.set(sessionId, next);
     return this.decorate(next);
   }
@@ -979,8 +993,8 @@ export class SessionManager {
    * （历史会话由列表补名兜底，见 #backfillTitles）。
    */
   #maybeAutoTitle(sessionId: string): void {
-    // 默认关闭（opt-in）：自动起名会真的调用模型接口，只有显式 TRINE_AUTO_TITLE=on 才开
-    if (process.env.TRINE_AUTO_TITLE !== 'on') return;
+    // 默认关闭（opt-in）：自动起名会真的调用模型接口，开关由 app 从 TRINE_AUTO_TITLE 传入
+    if (!this.#autoTitle) return;
     if (this.#flags?.autoTitle(sessionId) !== undefined) return;
     const meta = this.#meta.get(sessionId);
     if (meta === undefined) return;
@@ -992,9 +1006,8 @@ export class SessionManager {
   }
 
   /**
-   * 真正去打模型起名。轮末（#maybeAutoTitle）、列表补名（#backfillTitles）与启动
-   * 全量补齐（backfillAllTitles）共用，靠 #autoTitleInFlight / 冷却 / 次数上限
-   * 保证同一个会话不会并发或无限重试。
+   * 真正去打模型起名。轮末（#maybeAutoTitle）与列表补名（#backfillTitles）共用，
+   * 靠 #autoTitleInFlight / 冷却 / 次数上限保证同一个会话不会并发或无限重试。
    * @returns 本次是否真的发起了请求（没发起 = 已有标题 / 正在跑 / 冷却中 / 次数用完）
    */
   async #requestAutoTitle(sessionId: string, firstPrompt: string): Promise<boolean> {
@@ -1008,9 +1021,12 @@ export class SessionManager {
     }
     this.#autoTitleAttempts.set(sessionId, { at: this.#now(), n: (previous?.n ?? 0) + 1 });
     this.#autoTitleInFlight.add(sessionId);
+    const epoch = this.#titleEpoch.get(sessionId) ?? 0;
     try {
       const title = await this.#generateTitle(firstPrompt);
       if (title === undefined || flags.isDeleted(sessionId)) return true;
+      // 起名期间用户改过名：生成结果作废，别把正式标题盖回去
+      if ((this.#titleEpoch.get(sessionId) ?? 0) !== epoch || flags.pendingTitle(sessionId) !== undefined) return true;
       await flags.setAutoTitle(sessionId, title);
       const current = this.#meta.get(sessionId);
       if (current === undefined) return true;
@@ -1035,7 +1051,7 @@ export class SessionManager {
    * 所以反复刷新也不会把模型打爆。
    */
   #backfillTitles(list: SessionMeta[]): void {
-    if (process.env.TRINE_AUTO_TITLE !== 'on') return;
+    if (!this.#autoTitle) return;
     let started = 0;
     for (const meta of list) {
       if (started >= AUTO_TITLE_BACKFILL_PER_LIST) return;
@@ -1045,38 +1061,6 @@ export class SessionManager {
       void this.#requestAutoTitle(meta.sessionId, firstPrompt);
       if (this.#autoTitleInFlight.size > before) started++;
     }
-  }
-
-  /**
-   * 启动后一次性补齐存量会话的主题标题（历史欠账）。
-   *
-   * 与列表补名同一套判断，但不限「每次 2 个」：并发 3 个跑完为止。重启一次就
-   * 清干净，之后每轮结束补名 / 列表补名兜底。慢一点无所谓，别在启动瞬间把网关打满。
-   * @returns 本次实际发起起名的会话数
-   */
-  async backfillAllTitles(): Promise<number> {
-    if (process.env.TRINE_AUTO_TITLE !== 'on') return 0;
-    let list: SessionMeta[];
-    try {
-      list = await this.list();
-    } catch {
-      return 0;
-    }
-    const queue: { sessionId: string; firstPrompt: string }[] = [];
-    for (const meta of list) {
-      const firstPrompt = this.#autoTitleCandidate(meta);
-      if (firstPrompt !== undefined) queue.push({ sessionId: meta.sessionId, firstPrompt });
-    }
-    let started = 0;
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        const next = queue.shift();
-        if (next === undefined) return;
-        if (await this.#requestAutoTitle(next.sessionId, next.firstPrompt)) started++;
-      }
-    };
-    await Promise.all([worker(), worker(), worker()]);
-    return started;
   }
 
   /**

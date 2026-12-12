@@ -388,6 +388,10 @@ async function runOffline(command: Subcommand, home: string, io: CommandIO): Pro
     io.print('agent 没有在运行。先启动它（例如 systemctl --user start trine-agent），再新建会话。');
     return 1;
   }
+  if (command.name === 'session.send') {
+    io.print('agent 没有在运行。先启动它（例如 systemctl --user start trine-agent），再给会话发消息。');
+    return 1;
+  }
 
   let lock;
   try {
