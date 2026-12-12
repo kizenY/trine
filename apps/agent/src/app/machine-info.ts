@@ -98,9 +98,11 @@ import type {
 // - 0.32.5 起 trine 拉起的 agy 带 AGY_CLI_DISABLE_AUTO_UPDATE=true（配额探测的交互模式会触发自更新），
 //   更新只走 agy update；可执行文件指纹变了就在起 worker 前换新进程；协议不变
 // - 0.33.0 起支持 session.new / session.send 控制指令与 `trine-agent session new|send` CLI；
-//   会话主题标题（TRINE_AUTO_TITLE=on 时轮末自动起名 + 列表补名，会读 ~/.claude/settings.json
-//   的 env 并把首条消息发到那里的 ANTHROPIC_BASE_URL）；网关模型成本估算（~/.trine/pricing.json）；
-//   上下文用量按模型真实窗口（rawMaxTokens）而不是 autoCompactWindow 截断后的窗口显示
+//   session.send 的消息带 origin='cli'（网页气泡标「CLI」，历史回看同样保留）；session new 用
+//   bypassPermissions 必须显式加 --allow-bypass-permissions；会话主题标题（TRINE_AUTO_TITLE=on
+//   时轮末自动起名 + 列表补名，会读 ~/.claude/settings.json 的 env 并把首条消息发到那里的
+//   ANTHROPIC_BASE_URL）；网关模型成本估算（~/.trine/pricing.json）；上下文用量按模型真实窗口
+//   （rawMaxTokens）而不是 autoCompactWindow 截断后的窗口显示
 export const AGENT_VERSION = '0.33.0';
 
 export function buildMachineInfo(input: {

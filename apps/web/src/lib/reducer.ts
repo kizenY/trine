@@ -120,6 +120,8 @@ export const UserEntrySchema = z.object({
    * 目标消息，也用于和历史页去重。**加法字段**。
    */
   uuid: z.string().optional(),
+  /** 来源 `cli` = `trine-agent session send` 注入（agent ≥ 0.33.0）；缺省 = 网页输入 */
+  origin: z.literal('cli').optional(),
   /**
    * 附件（agent ≥ 0.11.0）。本设备发的、回显的都带 blob 引用；历史里的可能没有
    * （CLI 粘贴的图片 / agent 不知道），点开时用 uuid + 下标找 agent 重新上传。
@@ -569,6 +571,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
               status,
               messageId: event.messageId,
               text: event.text,
+              ...(event.origin === undefined ? {} : { origin: event.origin }),
               ...(event.attachments === undefined ? {} : { attachments: event.attachments }),
               ...(event.uuid === undefined ? {} : { uuid: event.uuid }),
               seq,
@@ -592,6 +595,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
             text: event.text,
             local: false,
             messageId: event.messageId,
+            ...(event.origin === undefined ? {} : { origin: event.origin }),
             ...(event.attachments === undefined ? {} : { attachments: event.attachments }),
             ...(event.uuid === undefined ? {} : { uuid: event.uuid }),
             seq,
@@ -1200,6 +1204,7 @@ function historyToEntry(item: HistoryItem): TimelineEntry {
         local: false,
         messageId: item.id,
         uuid: item.id,
+        ...(item.origin === undefined ? {} : { origin: item.origin }),
         ...(item.attachments === undefined ? {} : { attachments: item.attachments }),
         seq: 0,
         ts: item.ts,

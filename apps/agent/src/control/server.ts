@@ -65,6 +65,8 @@ export interface ControlHost {
   sendToSession?: (args: {
     sessionId: string;
     text: string;
+    /** `cli` = 来自 `trine-agent session send`，网页回显时标来源（可选，additive） */
+    origin?: 'cli';
   }) => Promise<{ clientMsgId: string; queued: boolean }>;
 }
 
@@ -350,7 +352,7 @@ export class ControlServer {
         if (send === undefined) throw new Error('这个 agent 不支持往会话里发消息');
         let result;
         try {
-          result = await send({ sessionId: request.sessionId, text: request.text });
+          result = await send({ sessionId: request.sessionId, text: request.text, origin: 'cli' });
         } catch (err) {
           this.#send(conn, {
             ev: 'session.send.response',

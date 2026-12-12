@@ -67,6 +67,14 @@ describe('reducer · assistant 流', () => {
 });
 
 describe('reducer · user.message 判别', () => {
+  test('带 origin=cli 的回显保留来源标记', () => {
+    const tl = apply(
+      emptyTimeline(),
+      ev({ type: 'user.message', ...S, messageId: 'u-cli', clientMsgId: 'c-cli', text: '来自 CLI', origin: 'cli' }, 9),
+    );
+    expect(tl.entries.find((e) => e.kind === 'user' && e.id === 'u-cli')).toMatchObject({ origin: 'cli' });
+  });
+
   test('带 clientMsgId 且命中本地条目 → 升级 confirmed（沿用本地 id，记 messageId 与 seq）', () => {
     let tl = addLocalUserEntry(emptyTimeline(), { clientMsgId: 'c1', text: 'hi', ts: 1 });
     tl = apply(tl, ev({ type: 'user.message', ...S, messageId: 'u1', clientMsgId: 'c1', text: 'hi' }, 7));

@@ -262,7 +262,7 @@ describe('控制通道：session.send', () => {
     await startServer(host);
     const io = new ScriptIO([]);
     expect(await run({ name: 'session.send', sessionId: 'sess-9', text: '你好' }, io)).toBe(0);
-    expect(host.sendToSessionCalls).toEqual([{ sessionId: 'sess-9', text: '你好' }]);
+    expect(host.sendToSessionCalls).toEqual([{ sessionId: 'sess-9', text: '你好', origin: 'cli' }]);
     expect(io.output).toContain('已发到会话 sess-9');
     expect(io.output).toContain('排队中');
   });

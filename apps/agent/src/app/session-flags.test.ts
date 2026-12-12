@@ -29,7 +29,15 @@ const readJson = async () => JSON.parse(await readFile(path, 'utf8')) as Record<
 describe('SessionFlagsStore · 读写', () => {
   test('不存在 → 空标记，不写文件', async () => {
     const store = await load();
-    expect(store.snapshot()).toEqual({ v: 1, archived: {}, deleted: {}, pendingTitle: {}, pinned: {}, autoTitles: {} });
+    expect(store.snapshot()).toEqual({
+      v: 1,
+      archived: {},
+      deleted: {},
+      pendingTitle: {},
+      pinned: {},
+      autoTitles: {},
+      cliMessages: {},
+    });
     await expect(stat(path)).rejects.toThrow();
     expect(logs).toEqual([]);
   });
@@ -84,7 +92,15 @@ describe('SessionFlagsStore · 读写', () => {
     await store.setPinned('s1', 2);
     await store.markDeleted('s1', 50);
     const file = await readJson();
-    expect(file).toEqual({ v: 1, archived: {}, deleted: { s1: 50 }, pendingTitle: {}, pinned: {}, autoTitles: {} });
+    expect(file).toEqual({
+      v: 1,
+      archived: {},
+      deleted: { s1: 50 },
+      pendingTitle: {},
+      pinned: {},
+      autoTitles: {},
+      cliMessages: {},
+    });
     expect((await load()).isDeleted('s1')).toBe(true);
   });
 
@@ -92,6 +108,15 @@ describe('SessionFlagsStore · 读写', () => {
     const store = await load();
     await store.setArchived('s1', 1);
     expect((await stat(path)).mode & 0o777).toBe(0o600);
+  });
+
+  test('cliMessages：记下 CLI 注入的转录 uuid，重载后仍在', async () => {
+    const store = await load();
+    await store.rememberCliMessage('uuid-1', 100);
+    expect(store.isCliMessage('uuid-1')).toBe(true);
+    expect(store.isCliMessage('uuid-2')).toBe(false);
+    const reloaded = await load();
+    expect(reloaded.isCliMessage('uuid-1')).toBe(true);
   });
 
   test('损坏 / schema 不符 → warn 回空、不抛，且之后能正常写', async () => {

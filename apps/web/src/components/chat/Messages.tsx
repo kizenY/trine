@@ -77,8 +77,17 @@ export function UserMessage({
         </div>
       )}
       {/* 时间、回退入口、状态同一行：回退平时透明但本来就占着这行，时间放进来不加高度 */}
-      {(entry.ts > 0 || onRewind !== undefined || badge.label !== undefined) && (
+      {(entry.ts > 0 || onRewind !== undefined || badge.label !== undefined || entry.origin !== undefined) && (
         <div className="flex items-center gap-2 text-[11.5px]">
+          {entry.origin === 'cli' && (
+            <span
+              data-testid="user-origin-cli"
+              title="通过 trine-agent session send 注入的消息"
+              className="border-border text-text-3 rounded-full border px-1.5 py-px text-[10px] font-medium tracking-wide"
+            >
+              CLI
+            </span>
+          )}
           {onRewind !== undefined && (
             <button
               type="button"

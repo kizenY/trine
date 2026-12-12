@@ -672,7 +672,12 @@ export class ClaudeSession implements EngineSession {
    *
    * @returns 是否是重复消息（调用方无需区分处理，回执逻辑已在内部完成）
    */
-  send(clientMsgId: string, text: string, prepared?: PreparedInput): { duplicate: boolean; uuid?: string } {
+  send(
+    clientMsgId: string,
+    text: string,
+    prepared?: PreparedInput,
+    options?: { origin?: 'cli' },
+  ): { duplicate: boolean; uuid?: string } {
     this.#touch();
     // 新消息即解除停止态：用户又开口了，说明要继续用这个会话。
     // error 态同理——下一条消息就是重试意图。
@@ -695,6 +700,7 @@ export class ClaudeSession implements EngineSession {
       messageId: clientMsgId,
       clientMsgId,
       text,
+      ...(options?.origin === undefined ? {} : { origin: options.origin }),
       ...(prepared === undefined || prepared.attachments.length === 0 ? {} : { attachments: prepared.attachments }),
       uuid,
     });

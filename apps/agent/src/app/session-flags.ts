@@ -54,6 +54,10 @@ export const FLAGS_SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 const TsMap = z.record(z.string(), z.number().int().nonnegative());
 
+/** CLI 注入消息标记的上限 / 一次淘汰量（见 rememberCliMessage） */
+const CLI_MESSAGE_CAP = 5000;
+const CLI_MESSAGE_PRUNE = 1000;
+
 export const SessionFlagsFileSchema = z.object({
   v: z.literal(1),
   archived: TsMap,
@@ -66,6 +70,11 @@ export const SessionFlagsFileSchema = z.object({
    * 显示优先级低于用户 /rename 的 customTitle，高于 SDK 的 summary。
    */
   autoTitles: z.record(z.string(), z.string()).default({}),
+  /**
+   * CLI 注入消息的转录 uuid（`session send` 用）。历史回看据此在气泡旁标
+   * 「CLI」，与网页真人输入区分。值是写入时刻，超过上限时按它淘汰最老的。
+   */
+  cliMessages: TsMap.default({}),
 });
 export type SessionFlagsFile = z.infer<typeof SessionFlagsFileSchema>;
 
@@ -168,6 +177,25 @@ export class SessionFlagsStore implements SessionFlags {
     return this.#persistOrRevert(() => {
       if (own(this.#data.autoTitles, sessionId) !== undefined) return;
       put(this.#data.autoTitles, sessionId, previous);
+    });
+  }
+
+  /** 这条转录 uuid 的 user 消息是 CLI 注入的 */
+  isCliMessage(uuid: string): boolean {
+    return own(this.#data.cliMessages, uuid) !== undefined;
+  }
+
+  /** 记下一条 CLI 注入消息；超过上限按时刻淘汰最老的，避免无限增长 */
+  rememberCliMessage(uuid: string, at: number): Promise<void> {
+    if (own(this.#data.cliMessages, uuid) !== undefined) return this.#settled();
+    const keys = Object.keys(this.#data.cliMessages);
+    if (keys.length >= CLI_MESSAGE_CAP) {
+      keys.sort((a, b) => (this.#data.cliMessages[a] ?? 0) - (this.#data.cliMessages[b] ?? 0));
+      for (const key of keys.slice(0, CLI_MESSAGE_PRUNE)) delete this.#data.cliMessages[key];
+    }
+    put(this.#data.cliMessages, uuid, at);
+    return this.#persistOrRevert(() => {
+      if (own(this.#data.cliMessages, uuid) === at) delete this.#data.cliMessages[uuid];
     });
   }
 
@@ -397,7 +425,7 @@ export class SessionFlagsStore implements SessionFlags {
 }
 
 function emptyFlags(): SessionFlagsFile {
-  return { v: 1, archived: {}, deleted: {}, pendingTitle: {}, pinned: {}, autoTitles: {} };
+  return { v: 1, archived: {}, deleted: {}, pendingTitle: {}, pinned: {}, autoTitles: {}, cliMessages: {} };
 }
 
 /** 只认自有属性（sessionId 来自远端，别让 `__proto__` 之类撞到原型链） */

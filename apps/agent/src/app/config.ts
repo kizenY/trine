@@ -143,8 +143,10 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
     --engine claude|codex  引擎，默认 claude
     --model M       模型；省略用 agent 自己的默认模型
     --permission-mode MODE  Claude 权限模式（default/acceptEdits/plan/bypassPermissions），默认 default
+    --allow-bypass-permissions  permission-mode=bypassPermissions 时必须显式加这个开关
     --engine-mode MODE     Codex 权限模式（read-only/workspace/full），仅 --engine codex 时用
-  session send    往已有会话里发一条用户消息（与网页输入框同一条路径，跑着的会话会排队）
+  session send    往已有会话里发一条用户消息（与网页输入框同一条路径，跑着的会话会排队；
+                  网页里这条消息会标「CLI」来源）
     --id SESSION    目标会话 id
     --text TEXT     消息内容（短文本）
     --text-file PATH  从 UTF-8 文件读消息内容（优先于 --text，中文/长文本推荐）
@@ -183,6 +185,8 @@ export function parseSubcommand(
   let restartNow = false;
   const isSession = first === 'session';
   const sessionFlags: Record<string, string> = {};
+  /** session new 用 bypassPermissions 需要显式开关（避免被注入的命令顺手全放行） */
+  let allowBypass = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--home' || arg.startsWith('--home=')) {
@@ -208,6 +212,10 @@ export function parseSubcommand(
       const value = argv[++i];
       if (value === undefined) throw new ConfigError(`${arg} 需要一个值`);
       restartFlags[arg.slice(2)] = value;
+      continue;
+    }
+    if (isSession && arg === '--allow-bypass-permissions') {
+      allowBypass = true;
       continue;
     }
     if (
@@ -285,6 +293,11 @@ export function parseSubcommand(
       const permissionMode = sessionFlags['permission-mode'];
       if (permissionMode !== undefined && !['default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(permissionMode)) {
         throw new ConfigError('--permission-mode 只能是 default / acceptEdits / plan / bypassPermissions');
+      }
+      // bypassPermissions 会跳过所有确认：从命令行建会话时必须显式加开关，
+      // 免得被别的会话里跑的命令 / 脚本顺手带上而不自知
+      if (permissionMode === 'bypassPermissions' && !allowBypass) {
+        throw new ConfigError('session new 用 bypassPermissions 需要显式加 --allow-bypass-permissions');
       }
       const engineMode = sessionFlags['engine-mode'];
       if (engineMode !== undefined && !['read-only', 'workspace', 'full'].includes(engineMode)) {

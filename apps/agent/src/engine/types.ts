@@ -14,6 +14,11 @@ import type {
   StopBgTaskResult,
 } from '../bridge/session.ts';
 
+/** send 的可选来源标记：`cli` = `trine-agent session send` 注入，网页据此显示标记 */
+export interface SendOptions {
+  origin?: 'cli';
+}
+
 /** 一个活跃会话：所有引擎都要提供的操作 */
 export interface EngineSession {
   readonly sessionId: string;
@@ -31,7 +36,7 @@ export interface EngineSession {
 
   meta(): SessionRuntimeMeta;
   bgTasks(): BgTask[];
-  send(clientMsgId: string, text: string, prepared?: PreparedInput): { duplicate: boolean; uuid?: string };
+  send(clientMsgId: string, text: string, prepared?: PreparedInput, options?: SendOptions): { duplicate: boolean; uuid?: string };
   recall(clientMsgId: string): boolean;
   respondPermission(verdict: PermissionVerdict): boolean;
   stop(): Promise<void>;

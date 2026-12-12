@@ -145,6 +145,11 @@ export const UserMessageSchema = z.object({
   messageId: z.string().min(1),
   /** 发起端的 clientMsgId，发起设备据此把本地暂存条目升级为已确认 */
   clientMsgId: z.string().optional(),
+  /**
+   * 消息来源：`cli` = `trine-agent session send` 注入（agent ≥ 0.33.0）。
+   * 网页据此在气泡旁显示「CLI」，与真人输入区分；历史回看见 HistoryItem。
+   */
+  origin: z.literal('cli').optional(),
   text: z.string(),
   /** 附件引用（agent ≥ 0.11.0）：其他设备据此从 relay 下载并解密 */
   attachments: z.array(AttachmentRefSchema).max(ATTACHMENTS_MAX_COUNT).optional(),

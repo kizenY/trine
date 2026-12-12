@@ -979,7 +979,7 @@ export class Router {
     if (entry !== undefined) {
       // 还没发过消息的 thread 没落盘，没有历史可读
       if (this.#deps.state.sessionParams(sessionId)?.started === false) return [];
-      return entry.engine.history(sessionId);
+      return this.#markCliOrigins(await entry.engine.history(sessionId));
     }
     const live = this.#deps.manager.get(sessionId);
     const pending =
@@ -987,7 +987,17 @@ export class Router {
     const [all, origins] = await Promise.all([this.#readTranscript(sessionId), this.#readOrigins(sessionId)]);
     const messages = cutAtRewind(all, pending?.dropFrom);
     const attachments = (await this.#deps.attachments?.historyIndex(sessionId)) ?? new Map();
-    return toHistoryItems(messages, attachments, origins, { cutAtRewind: messages.length !== all.length });
+    return this.#markCliOrigins(
+      toHistoryItems(messages, attachments, origins, { cutAtRewind: messages.length !== all.length }),
+    );
+  }
+
+  /** CLI 注入的 user 消息带上 origin，历史回看与实时回显看到同一个来源标记 */
+  #markCliOrigins(items: HistoryItem[]): HistoryItem[] {
+    if (!items.some((item) => item.kind === 'user' && this.#deps.flags.isCliMessage(item.id))) return items;
+    return items.map((item) =>
+      item.kind === 'user' && this.#deps.flags.isCliMessage(item.id) ? { ...item, origin: 'cli' as const } : item,
+    );
   }
 
   /** 原始转录的来源信息（见 readTranscriptOriginsFn）；读不到 undefined，调用方退回结构校验 */
@@ -2074,13 +2084,21 @@ export class Router {
   }
 
   /** 代发一条消息（调用方已在该会话链上）：与 input.send 相同的路径 */
-  async #sendNow(sessionId: string, text: string): Promise<{ clientMsgId: string; queued: boolean }> {
+  async #sendNow(
+    sessionId: string,
+    text: string,
+    options?: { origin?: 'cli' },
+  ): Promise<{ clientMsgId: string; queued: boolean }> {
     if (this.#deps.flags.isDeleted(sessionId)) throw new Error('会话已删除');
     const session = await this.resolveSession(sessionId);
     if (session === undefined) throw new Error('无法打开这个会话（会话不存在，或活跃会话已达上限）');
     const clientMsgId = randomUUID();
     const queued = session.state === 'running' || session.state === 'waiting_permission';
-    session.send(clientMsgId, text);
+    const sent = session.send(clientMsgId, text, undefined, options);
+    // CLI 注入：记下转录 uuid，历史回看也标来源（记失败不影响发送）
+    if (options?.origin === 'cli' && sent.uuid !== undefined) {
+      await this.#deps.flags.rememberCliMessage(sent.uuid, this.#now()).catch(() => {});
+    }
     this.#deps.state.updateSession(sessionId, { started: true });
     if (this.#deps.flags.pendingTitle(sessionId) !== undefined) await this.#mutations.flushPendingTitle(sessionId);
     return { clientMsgId, queued };
@@ -2248,8 +2266,12 @@ export class Router {
    * 以用户消息的身份往会话里发一条（agent 重启后的续跑提示）：排在该会话的命令链上，
    * 与 input.send 同一条路径；会话不在内存里就 resume。
    */
-  sendAsUser(sessionId: string, text: string): Promise<{ clientMsgId: string; queued: boolean }> {
-    return this.#onChain(sessionId, () => this.#sendNow(sessionId, text));
+  sendAsUser(
+    sessionId: string,
+    text: string,
+    options?: { origin?: 'cli' },
+  ): Promise<{ clientMsgId: string; queued: boolean }> {
+    return this.#onChain(sessionId, () => this.#sendNow(sessionId, text, options));
   }
 
   /** 刷新订阅限额用量并回机器级应答（新数据已随 machine.info 广播） */

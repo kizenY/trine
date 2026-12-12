@@ -308,6 +308,8 @@ export const HistoryItemSchema = z.discriminatedUnion('kind', [
     kind: z.literal('user'),
     id: z.string().min(1),
     text: z.string(),
+    /** 来源：`cli` = CLI 注入（agent ≥ 0.33.0）；缺省 = 网页真人输入 */
+    origin: z.literal('cli').optional(),
     /** 附件（agent ≥ 0.11.0）；下标即 `attachment.fetch.request` 的 index */
     attachments: z.array(HistoryAttachmentSchema).max(ATTACHMENTS_MAX_COUNT).optional(),
     ts: TimestampSchema,

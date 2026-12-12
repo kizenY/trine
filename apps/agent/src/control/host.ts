@@ -59,7 +59,8 @@ export function agentControlHost(app: AgentApp): ControlHost {
       };
     },
     // 与网页输入框同一条路径：会话不在内存里会 resume，跑着的会话排进命令链
-    sendToSession: ({ sessionId, text }) => app.router.sendAsUser(sessionId, text),
+    sendToSession: ({ sessionId, text, origin }) =>
+      app.router.sendAsUser(sessionId, text, origin === undefined ? undefined : { origin }),
   };
 }
 

@@ -204,6 +204,8 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   readonly #pending = new Map<string, PendingApproval>();
   readonly #inFlightTools = new Map<string, number>();
   readonly #attachments = new Map<string, NonNullable<PreparedInput['attachments']>>();
+  /** CLI 注入的消息（出队回显时带上 origin，网页显示标记） */
+  readonly #cliOrigins = new Set<string>();
 
   readonly permissions = {
     snapshot: (): readonly PendingPermissionSnapshot[] =>
@@ -348,7 +350,12 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     return { ok: false, code: 'not_found', message: '这个引擎没有后台任务' };
   }
 
-  send(clientMsgId: string, text: string, prepared?: PreparedInput): { duplicate: boolean; uuid?: string } {
+  send(
+    clientMsgId: string,
+    text: string,
+    prepared?: PreparedInput,
+    options?: { origin?: 'cli' },
+  ): { duplicate: boolean; uuid?: string } {
     this.#touch();
     if (!this.#running) this.#stopping = false;
     const result = this.#queue.enqueue(clientMsgId, text, prepared?.content);
@@ -357,6 +364,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       return { duplicate: true };
     }
     this.#attachments.set(clientMsgId, prepared?.attachments ?? []);
+    if (options?.origin === 'cli') this.#cliOrigins.add(clientMsgId);
     if (this.#running) this.#emit({ type: 'input.queued', clientMsgId });
     else void this.#runNext();
     return { duplicate: false };
@@ -390,6 +398,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       messageId: next.clientMsgId,
       clientMsgId: next.clientMsgId,
       text: next.text,
+      ...(this.#cliOrigins.delete(next.clientMsgId) ? { origin: 'cli' as const } : {}),
       ...(attachments.length === 0 ? {} : { attachments }),
     });
     this.#setState('running');
@@ -959,6 +968,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#touch();
     for (const dropped of this.#queue.clear()) {
       this.#attachments.delete(dropped.clientMsgId);
+      this.#cliOrigins.delete(dropped.clientMsgId);
       this.#emit({ type: 'input.cancelled', clientMsgId: dropped.clientMsgId, reason: 'stopped' });
     }
     const cancelled = [...this.#pending.values()];

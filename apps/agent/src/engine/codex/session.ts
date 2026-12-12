@@ -377,7 +377,12 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     return { ok: false, code: 'not_found', message: '这个引擎没有后台任务' };
   }
 
-  send(clientMsgId: string, text: string, prepared?: PreparedInput): { duplicate: boolean; uuid?: string } {
+  send(
+    clientMsgId: string,
+    text: string,
+    prepared?: PreparedInput,
+    options?: { origin?: 'cli' },
+  ): { duplicate: boolean; uuid?: string } {
     this.#touch();
     // 停止还在进行时（turn id 没到、中断没回）不能撤销它，否则原来那一轮会接着跑
     if (!this.#running) this.#stopping = false;
@@ -387,12 +392,15 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       return { duplicate: true };
     }
     this.#attachments.set(clientMsgId, prepared?.attachments ?? []);
+    if (options?.origin === 'cli') this.#cliOrigins.add(clientMsgId);
     if (this.#running) this.#emit({ type: 'input.queued', clientMsgId });
     else void this.#runNext();
     return { duplicate: false };
   }
 
   readonly #attachments = new Map<string, NonNullable<PreparedInput['attachments']>>();
+  /** CLI 注入的消息（出队回显时带上 origin，网页显示标记） */
+  readonly #cliOrigins = new Set<string>();
 
   recall(clientMsgId: string): boolean {
     this.#touch();
@@ -422,6 +430,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       messageId: next.clientMsgId,
       clientMsgId: next.clientMsgId,
       text: next.text,
+      ...(this.#cliOrigins.delete(next.clientMsgId) ? { origin: 'cli' as const } : {}),
       ...(attachments.length === 0 ? {} : { attachments }),
     });
     this.#setState('running');
@@ -1170,6 +1179,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     this.#touch();
     for (const dropped of this.#queue.clear()) {
       this.#attachments.delete(dropped.clientMsgId);
+      this.#cliOrigins.delete(dropped.clientMsgId);
       this.#emit({ type: 'input.cancelled', clientMsgId: dropped.clientMsgId, reason: 'stopped' });
     }
     // 停止之前已到、还在归属查询 / 补读 diff 的请求：之后转来时按停止处理（评审复审 部分4 / 新中1）

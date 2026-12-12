@@ -145,6 +145,15 @@ describe('parseSubcommand', () => {
     expect(() => parseSubcommand(['session', 'send', '--id', 's1'], {})).toThrow(/--text/);
   });
 
+  test('session new：bypassPermissions 必须显式加 --allow-bypass-permissions', () => {
+    const base = ['session', 'new', '--cwd', '/r', '--prompt', 'x', '--permission-mode', 'bypassPermissions'];
+    expect(() => parseSubcommand(base, {})).toThrow(/--allow-bypass-permissions/);
+    expect(parseSubcommand([...base, '--allow-bypass-permissions'], {})?.command).toMatchObject({
+      name: 'session.new',
+      permissionMode: 'bypassPermissions',
+    });
+  });
+
   test('--home 覆盖 TRINE_HOME，两种写法都收；默认 ~/.trine', () => {
     expect(parseSubcommand(['pair', '--home', '/tmp/a'], { TRINE_HOME: '/x' })?.home).toBe('/tmp/a');
     expect(parseSubcommand(['pair', '--home=/tmp/b'], {})?.home).toBe('/tmp/b');
