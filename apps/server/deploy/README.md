@@ -300,9 +300,16 @@ Deployment notes:
 
 - Requires this server version **and** the matching web build — deploy both
   together (an old web build cannot parse the new `push.config` frame).
-- Same desensitized wording as Bark (machine label + event type), per-device
-  delivery and suppression: a device gets a push only when it has no live
-  WebSocket connection.
+- Wording follows `push.text` (machine label, event type and the session
+  title), per-device delivery and suppression: a device gets a push unless it
+  has a live WebSocket **and** reports the page as visible (`push.visibility`;
+  locked or backgrounded clients still get pushed). Notification tags are
+  scoped per machine + session + class, so two sessions cannot replace each
+  other's notifications.
+- Push endpoints are restricted to known push services (FCM, Apple, Mozilla
+  autopush, WNS) and private / loopback addresses are rejected. If you use a
+  self-hosted push service, add its host to `TRINE_PUSH_ALLOWED_HOSTS`
+  (comma separated) before subscribing.
 
 ## 7. Backups
 
