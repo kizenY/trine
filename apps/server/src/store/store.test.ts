@@ -149,6 +149,39 @@ describe('schema 迁移', () => {
     expect(parked.pendingCount('mbp', 200)).toBe(3);
   });
 
+  /**
+   * 本 PR 早期版本把推送表放在 v5/v6（之后 #3 的 c2a 迁移占了 v5，推送顺延到
+   * v6/v7）。那种库的 user_version 已经是 6：升级后 v7 的 CREATE TABLE push_mutes
+   * 会撞上已存在的表，parked_frames 也拿不到 v5 的 sender_id。migrate 的兼容
+   * 分支要先补列、并用 IF NOT EXISTS 建表。
+   */
+  test('旧版 PR 的 v6 库（推送占 v5/v6）升级不撞表，并补上 parked_frames.sender_id', () => {
+    const db = new Database(':memory:');
+    migrate(db as never, { upTo: 4 });
+    // 旧版 PR 的 v5/v6：推送表已经建过
+    db.exec(`
+      CREATE TABLE push_subscriptions (
+        device_id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL,
+        auth TEXT NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE push_vapid (
+        id INTEGER PRIMARY KEY CHECK (id = 1), public_key TEXT NOT NULL,
+        private_key TEXT NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE TABLE push_mutes (
+        device_id TEXT NOT NULL, session_id TEXT NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY (device_id, session_id)
+      );
+      PRAGMA user_version = 6;
+    `);
+    expect(() => migrate(db as never)).not.toThrow();
+    expect((db.query('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(SCHEMA_VERSION);
+    const columns = (db.query("SELECT name FROM pragma_table_info('parked_frames')").all() as { name: string }[]).map(
+      (c) => c.name,
+    );
+    expect(columns).toContain('sender_id');
+  });
+
   test('c2a 帧读回时设备维度落在 senderDeviceId 上；方向与维度写歪直接抛错', () => {
     store.appendRelayFrame(c2aFrame({ senderDeviceId: 'phone', seq: 3 }));
     const stored = store.getFrame('mbp', 's1', 'c2a', 3, 'phone');

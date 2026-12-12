@@ -235,7 +235,7 @@ const MIGRATIONS: string[] = [
   // 浏览器轮换 endpoint 时旧订阅自然作废，不必为幽灵 endpoint 留多行。
   // 存的字段与 transport.ts push.subscribe 帧一一对应（† 清单口径）。
   `
-  CREATE TABLE push_subscriptions (
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
     device_id   TEXT PRIMARY KEY,
     endpoint    TEXT NOT NULL,
     p256dh      TEXT NOT NULL,
@@ -245,7 +245,7 @@ const MIGRATIONS: string[] = [
 
   -- VAPID 应用服务器密钥对（RFC 8292）：首启自动生成，落库跨重启稳定。
   -- 公钥发给每个订阅者（push.config），私钥只用于本地签名，绝不出进程。
-  CREATE TABLE push_vapid (
+  CREATE TABLE IF NOT EXISTS push_vapid (
     id          INTEGER PRIMARY KEY CHECK (id = 1),
     public_key  TEXT NOT NULL,
     private_key TEXT NOT NULL,
@@ -254,7 +254,7 @@ const MIGRATIONS: string[] = [
   // v7: 每设备的会话推送静音名单（push.mute 全量覆盖式更新）。
   // sessionId 是 transport 明文路由字段，存它不破零知识（见 transport.ts 注释）。
   `
-  CREATE TABLE push_mutes (
+  CREATE TABLE IF NOT EXISTS push_mutes (
     device_id   TEXT NOT NULL,
     session_id  TEXT NOT NULL,
     updated_at  INTEGER NOT NULL,
@@ -300,6 +300,20 @@ export function migrate(
     );
   }
 
+  // ---- 兼容本 PR 早期版本用过的迁移编号 ----
+  // 推送表最初放在 v5/v6，之后 #3 的 c2a 迁移占了 v5、推送顺延到 v6/v7。
+  // 那种库的 user_version 已经是 6，升级后不会重跑 v5，parked_frames 里就没有
+  // sender_id（同 seq 的排队帧会认错）；v7 建 push_mutes 也会撞上已存在的表。
+  // 所以跑剩余迁移前先修一次：缺 sender_id 就按 v5 同一份 SQL 重建（历史行
+  // 回填 ''），推送表的 CREATE 已改成 IF NOT EXISTS。重复执行是幂等的。
+  if (
+    current >= 5 &&
+    tableExists(db, 'parked_frames') &&
+    !columnExists(db, 'parked_frames', 'sender_id')
+  ) {
+    db.transaction(() => db.exec(MIGRATIONS[4]!))();
+  }
+
   for (let v = current; v < target; v++) {
     const sql = MIGRATIONS[v]!;
     db.transaction(() => {
@@ -308,4 +322,20 @@ export function migrate(
       db.run(`PRAGMA user_version = ${v + 1}`);
     })();
   }
+}
+
+/** 表是否存在（迁移兼容检查用；表名只接受调用处的字面量） */
+function tableExists(db: Parameters<typeof migrate>[0], table: string): boolean {
+  const row = db
+    .query(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = '${table}'`)
+    .get() as { n?: number } | undefined;
+  return (row?.n ?? 0) > 0;
+}
+
+/** 列是否存在（同上，表名 / 列名只接受字面量） */
+function columnExists(db: Parameters<typeof migrate>[0], table: string, column: string): boolean {
+  const row = db
+    .query(`SELECT COUNT(*) AS n FROM pragma_table_info('${table}') WHERE name = '${column}'`)
+    .get() as { n?: number } | undefined;
+  return (row?.n ?? 0) > 0;
 }
