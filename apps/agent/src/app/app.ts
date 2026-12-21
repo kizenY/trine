@@ -56,6 +56,7 @@ import { agentPaths, type AgentConfig } from './config.ts';
 import { CommandsProbe } from './commands-probe.ts';
 import { MachineStatsSampler, MachineStatsWatcher } from './machine-stats.ts';
 import { PlanUsageTracker } from './plan-usage.ts';
+import { UsageStatsService } from './usage-stats.ts';
 import { CwdStore } from './cwd-store.ts';
 import {
   ClaudeUpdater,
@@ -313,6 +314,13 @@ export class AgentApp {
           });
     // {home}/pricing.json（可选）：第三方模型的单价，缺席则沿用 SDK 成本
     const priceTable = loadPriceTable(join(resolve(config.home), 'pricing.json'), log);
+    const usageStats = new UsageStatsService({
+      home: resolve(config.home),
+      projectsRoot: join(homedir(), '.claude', 'projects'),
+      ...(priceTable === undefined ? {} : { priceTable }),
+      now,
+      log,
+    });
     const geminiBin = config.geminiEnabled === true ? (Bun.which(config.geminiBin ?? GEMINI_DEFAULT_BIN) ?? undefined) : undefined;
     const injected = deps.spawnGeminiAcp;
     const geminiSpawn: Partial<Record<GeminiProcessName, SpawnAcp>> | undefined =
@@ -505,6 +513,7 @@ export class AgentApp {
           : [{ id: GEMINI_ENGINE_ID, label: 'Gemini', defaultModel: GEMINI_DEFAULT_MODEL, isMode: isGeminiMode, engine: gemini }],
       restartAgent: async (action) => (action === 'cancel' ? app.cancelRestart() : app.restartAgent({ mode: action === 'now' ? 'now' : 'when_idle' })),
       machineStats,
+      usageStats,
       now,
       log,
       ...(deps.getSessionMessagesFn === undefined ? {} : { getSessionMessagesFn: deps.getSessionMessagesFn }),

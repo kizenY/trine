@@ -53,7 +53,7 @@ export function AttachmentStrip({
           {d.status === 'uploading' && (
             <>
               <span className="absolute inset-0 flex items-center justify-center bg-black/25">
-                <LoaderCircleIcon className="size-4 animate-spin text-white" />
+                <LoaderCircleIcon className="size-4 motion-safe:animate-spin text-white" />
               </span>
               <span
                 className="bg-brand absolute bottom-0 left-0 h-0.5 transition-[width]"

@@ -61,7 +61,7 @@ export function AppHead({
         </NavLink>
       )}
       <div className="min-w-0 flex-1">
-        <div className="truncate text-[15px] font-semibold">{title}</div>
+        <h1 className="truncate text-[15px] font-semibold">{title}</h1>
         {meta !== undefined && <div className="text-text-2 truncate font-mono text-[11.5px]">{meta}</div>}
       </div>
       {right}

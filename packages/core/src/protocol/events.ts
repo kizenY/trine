@@ -61,6 +61,7 @@ import {
   EngineModeSchema,
   MachineInfoSchema,
   MachineStatsSchema,
+  MachineUsageStatsSchema,
   McpServerStatusSchema,
   PermissionModeSchema,
   RunPhaseSchema,
@@ -1482,6 +1483,36 @@ export const MachineUsageResponseSchema = z.object({
     .optional(),
 });
 
+// --- §3.2b 用量统计（usage-stats，agent 0.34.0 起） ---
+//
+// 语义：按需读取本机 CC 转录（~/.claude/projects）的增量索引，返回今日 / 近 7 天 /
+// 近 30 天请求数、token、估算费用，近 30 天每日趋势与按模型拆分。每次请求最多花
+// 一小段预算增量扫描，没扫完在 scanning 里标明，下次请求接着扫。应答只发给请求设备。
+//
+// 互操作：旧 agent 不认识本 type → client 只能等超时；client 按 agentVersion 探测。
+
+/** client → agent：取用量统计（机器级帧） */
+export const MachineUsageStatsRequestSchema = z.object({
+  type: z.literal('machine.usage.stats.request'),
+  ...c2aBase,
+  reqId: ReqIdSchema,
+});
+
+/** agent → client：`machine.usage.stats.request` 的应答（只发给请求设备） */
+export const MachineUsageStatsResponseSchema = z.object({
+  type: z.literal('machine.usage.stats.response'),
+  ...a2cBase,
+  reqId: ReqIdSchema,
+  ok: z.boolean(),
+  stats: MachineUsageStatsSchema.optional(),
+  error: z
+    .object({
+      code: z.literal('failed'),
+      message: z.string().max(300),
+    })
+    .optional(),
+});
+
 // --- §3.2a 重启 agent（agent-restart，agent 0.18.0 起） ---
 //
 // 语义：`schedule` 先预检（依赖与工作区代码能否加载），通过后进入排空：等全部会话
@@ -2066,6 +2097,7 @@ export const AgentToClientEventSchema = z.discriminatedUnion('type', [
   MachineEngineAutoUpdateResponseSchema,
   MachineEngineRestartResponseSchema,
   MachineUsageResponseSchema,
+  MachineUsageStatsResponseSchema,
   MachineAgentRestartResponseSchema,
   MachineStatsEventSchema,
   ExtCatalogResponseSchema,
@@ -2127,6 +2159,7 @@ export const ClientToAgentEventSchema = z.discriminatedUnion('type', [
   MachineEngineAutoUpdateSetSchema,
   MachineEngineRestartRequestSchema,
   MachineUsageRequestSchema,
+  MachineUsageStatsRequestSchema,
   MachineAgentRestartRequestSchema,
   MachineStatsRequestSchema,
   ExtCatalogRequestSchema,

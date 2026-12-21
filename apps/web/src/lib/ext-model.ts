@@ -19,6 +19,7 @@ import {
   type ExtPlanEdit,
   type ExtPoint,
   type ExtRecord,
+  type ExtSpeakEffect,
   type MachineInfo,
   type PermissionMode,
 } from '@trine/core';
@@ -206,6 +207,12 @@ export interface LocalEffectHandlers {
    * 也不声明 files.open 特性（agent 就不会给带它的动作），万一收到也忽略。
    */
   filesOpen?: (effect: ExtFilesOpenEffect) => void;
+  /**
+   * 语音播报 / 停止播报（speak / speak.stop）。浏览器支持 speechSynthesis 时提供；
+   * 不提供时也不声明 speak 特性，agent 就不会下发带它的动作。
+   */
+  speak?: (effect: ExtSpeakEffect) => void;
+  speakStop?: () => void;
 }
 
 export async function applyLocalEffects(effects: readonly ExtLocalEffect[], handlers: LocalEffectHandlers): Promise<void> {
@@ -213,6 +220,8 @@ export async function applyLocalEffects(effects: readonly ExtLocalEffect[], hand
     if (effect.type === 'prompt.insert') handlers.insert(effect.text);
     else if (effect.type === 'copy') await handlers.copy(effect.text);
     else if (effect.type === 'files.open') handlers.filesOpen?.(effect);
+    else if (effect.type === 'speak') handlers.speak?.(effect);
+    else if (effect.type === 'speak.stop') handlers.speakStop?.();
     else handlers.refresh();
   }
 }
@@ -229,8 +238,14 @@ export const EXT_CLIENT_INSTANCE: string =
  * 列出的 ∩ 贡献点能执行的（与 agent 同一个 negotiateExtFeatures）。所以声明的就是 agent 会回的
  * 有效集，请求与应答的缓存键一致；旧 agent 不列 features，就什么都不声明。
  */
-export function webExtFeatures(point: ExtPoint, handlers: { filesOpen?: unknown }, agentFeatures: readonly string[] | undefined): ExtFeature[] {
-  const mine: ExtFeature[] = handlers.filesOpen !== undefined ? ['files.open'] : [];
+export function webExtFeatures(
+  point: ExtPoint,
+  handlers: { filesOpen?: unknown; speak?: unknown },
+  agentFeatures: readonly string[] | undefined,
+): ExtFeature[] {
+  const mine: ExtFeature[] = [];
+  if (handlers.filesOpen !== undefined) mine.push('files.open');
+  if (handlers.speak !== undefined) mine.push('speak');
   return negotiateExtFeatures(mine, agentFeatures ?? [], point);
 }
 
@@ -238,8 +253,12 @@ export function webExtFeatures(point: ExtPoint, handlers: { filesOpen?: unknown 
  * 本地动作能不能整条执行：用到的特性本页都有处理器。不能就整条不执行（不只执行其中一部分）。
  * 返回缺的特性；undefined = 可以执行。
  */
-export function missingLocalHandler(effects: readonly ExtLocalEffect[], handlers: { filesOpen?: unknown }): string | undefined {
-  return effects.some((e) => e.type === 'files.open') && handlers.filesOpen === undefined ? 'files.open' : undefined;
+export function missingLocalHandler(effects: readonly ExtLocalEffect[], handlers: { filesOpen?: unknown; speak?: unknown }): string | undefined {
+  for (const effect of effects) {
+    if (effect.type === 'files.open' && handlers.filesOpen === undefined) return 'files.open';
+    if ((effect.type === 'speak' || effect.type === 'speak.stop') && handlers.speak === undefined) return 'speak';
+  }
+  return undefined;
 }
 
 export interface LocalActionDeps {
@@ -268,6 +287,8 @@ export async function executeLocalAction(effects: readonly ExtLocalEffect[], dep
   for (const effect of effects) {
     if (effect.type === 'prompt.insert') inserts.push(effect.text);
     else if (effect.type === 'files.open') open = effect;
+    else if (effect.type === 'speak') deps.handlers().speak?.(effect);
+    else if (effect.type === 'speak.stop') deps.handlers().speakStop?.();
     else if (effect.type === 'refresh') deps.handlers().refresh();
     else {
       await deps.handlers().copy(effect.text);

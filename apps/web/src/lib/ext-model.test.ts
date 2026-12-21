@@ -153,6 +153,21 @@ describe('applyLocalEffects', () => {
     await applyLocalEffects([{ type: 'files.open', path: '/w/a.md' }], handlers);
     expect(opened).toHaveLength(1);
   });
+
+  test('speak / speak.stop 交给本地语音处理器；没有处理器时忽略', async () => {
+    const calls: string[] = [];
+    const handlers = { insert: () => {}, copy: async () => true, refresh: () => {} };
+    await applyLocalEffects(
+      [
+        { type: 'speak', text: '你好', rate: 1.2 },
+        { type: 'speak.stop' },
+      ],
+      { ...handlers, speak: (e) => calls.push(`speak:${e.text}:${e.rate}`), speakStop: () => calls.push('stop') },
+    );
+    expect(calls).toEqual(['speak:你好:1.2', 'stop']);
+    await applyLocalEffects([{ type: 'speak', text: 'x' }], handlers);
+    expect(calls).toHaveLength(2);
+  });
 });
 
 describe('特性声明与会话绑定', () => {
@@ -166,6 +181,29 @@ describe('特性声明与会话绑定', () => {
     for (const point of ['workspacePanel', 'composerAction', 'newSession', 'linkPicker'] as const) {
       expect(webExtFeatures(point, { filesOpen: fn }, agent)).toEqual([]);
     }
+  });
+
+  test('speak：会话面板和工作区面板都声明；没有处理器 / 旧 agent 不声明', () => {
+    const fn = (): void => {};
+    const agent = ['files.open', 'speak'];
+    expect(webExtFeatures('sessionPanel', { speak: fn }, agent)).toEqual(['speak']);
+    expect(webExtFeatures('workspacePanel', { speak: fn }, agent)).toEqual(['speak']);
+    expect(webExtFeatures('sessionPanel', { filesOpen: fn, speak: fn }, agent)).toEqual(['files.open', 'speak']);
+    expect(webExtFeatures('sessionPanel', {}, agent)).toEqual([]);
+    expect(webExtFeatures('sessionPanel', { speak: fn }, ['files.open'])).toEqual([]);
+    expect(webExtFeatures('sessionPanel', { speak: fn }, undefined)).toEqual([]);
+    // speak 不是编辑 / 关联入口的特效
+    for (const point of ['composerAction', 'newSession', 'linkPicker'] as const) {
+      expect(webExtFeatures(point, { speak: fn }, agent)).toEqual([]);
+    }
+  });
+
+  test('missingLocalHandler：speak 没有处理器时整条不执行', () => {
+    expect(missingLocalHandler([{ type: 'speak', text: 'x' }], {})).toBe('speak');
+    expect(missingLocalHandler([{ type: 'speak.stop' }], {})).toBe('speak');
+    expect(missingLocalHandler([{ type: 'prompt.insert', text: 'x' }, { type: 'speak', text: 'y' }], {})).toBe('speak');
+    const speak = (): void => {};
+    expect(missingLocalHandler([{ type: 'speak', text: 'x' }, { type: 'speak.stop' }], { speak })).toBeUndefined();
   });
 
   test('readKey 按特性集区分；应答按它带回的 features 落到同一个键', () => {
@@ -233,6 +271,31 @@ describe('特性声明与会话绑定', () => {
       const { calls, deps } = make({ here: true, filesOpen: false });
       await executeLocalAction([{ type: 'prompt.insert', text: 'x' }, { type: 'files.open', path: '/a' }], deps);
       expect(calls).toEqual(['blocked:missing:files.open']);
+    });
+
+    test('speak / speak.stop 按顺序执行；不绑会话，离开页面也照常播完（效果在点击手势里已启动）', async () => {
+      const calls: string[] = [];
+      const speakHandler = (e: { type: 'speak'; text: string; rate?: number }): void => {
+        calls.push(`speak:${e.text}`);
+      };
+      await executeLocalAction(
+        [
+          { type: 'speak', text: 'a', rate: 1.1 },
+          { type: 'speak.stop' },
+        ],
+        {
+          handlers: () => ({
+            insert: (t) => calls.push(`insert:${t}`),
+            copy: async () => true,
+            refresh: () => calls.push('refresh'),
+            speak: speakHandler,
+            speakStop: () => calls.push('stop'),
+          }),
+          stillHere: () => false,
+          blocked: (reason, detail) => calls.push(`blocked:${reason}:${detail}`),
+        },
+      );
+      expect(calls).toEqual(['speak:a', 'stop']);
     });
   });
 

@@ -13,6 +13,7 @@ import { useTrine } from '@/app/runtime.ts';
 import { effortOptions } from '@/lib/engine-model.ts';
 import { clickEngineMode, clickMode, engineModeWarning, PERMISSION_MODE_OPTIONS, pendingWarning } from '@/components/sheets/permission-mode.ts';
 import { cn } from '@/lib/utils.ts';
+import { isImeConfirming } from '@/lib/ime.ts';
 import { modelChoices, switchEngine, switchModel, type SessionCreateStep, type SessionDraft } from './plan-edit.ts';
 
 function Row({ label, children }: { label: string; children: React.ReactNode }): React.JSX.Element {
@@ -103,12 +104,14 @@ export function PlanSessionEditor({
       <div className="flex gap-1.5">
         <Input
           data-testid="plan-custom-model"
+          aria-label="自定义模型名"
           className="h-7 font-mono text-xs"
           placeholder="自定义模型名"
           value={customModel}
           onChange={(e) => setCustomModel(e.target.value)}
           onKeyDown={(e) => {
             if (e.key !== 'Enter') return;
+            if (isImeConfirming(e)) return;
             e.preventDefault();
             applyCustomModel();
           }}
@@ -171,7 +174,7 @@ export function PlanSessionEditor({
           ))}
       </div>
       {warning !== '' && (
-        <p data-testid="plan-mode-warning" className="text-red text-[11.5px]">
+        <p data-testid="plan-mode-warning" role="alert" className="text-red text-[11.5px]">
           {warning}
         </p>
       )}
@@ -179,6 +182,7 @@ export function PlanSessionEditor({
       <SectionLabel>首条消息</SectionLabel>
       <Textarea
         data-testid="plan-prompt"
+        aria-label="首条消息"
         className="max-h-64 min-h-24 font-mono text-[12px]"
         value={draft.prompt}
         onChange={(e) => onChange({ ...draft, prompt: e.target.value })}

@@ -103,7 +103,9 @@ import type {
 //   时轮末自动起名 + 列表补名，会读 ~/.claude/settings.json 的 env 并把首条消息发到那里的
 //   ANTHROPIC_BASE_URL）；网关模型成本估算（~/.trine/pricing.json）；上下文用量按模型真实窗口
 //   （rawMaxTokens）而不是 autoCompactWindow 截断后的窗口显示
-export const AGENT_VERSION = '0.33.0';
+// - 0.34.0 起支持 machine.usage.stats.request：按需返回本机 CC 转录汇总的今日 / 近 7 天 /
+//   近 30 天请求数、token、估算费用（按 pricing.json）与按模型拆分，并带扩展缓存的 DeepSeek 余额
+export const AGENT_VERSION = '0.34.0';
 
 export function buildMachineInfo(input: {
   name: string;

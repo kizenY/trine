@@ -17,12 +17,129 @@
  * 每次启动若本地开关是开的，就把**当前**订阅重报一遍（服务端按设备覆盖
  * 存储，幂等），漂移自动收敛。
  */
+import { createStore, get, set } from 'idb-keyval';
 import type { TrineClient } from './client.ts';
 
 const SW_URL = '/sw.js';
 const ENABLED_KEY = 'trine.push.enabled';
 /** 会话静音名单（sessionId 数组）：本地列表即真相，改完全量重报给 relay */
 const MUTES_KEY = 'trine.push.mutes';
+
+/**
+ * 推送偏好/主管 id 的 Cache Storage 旁路（与 SW 共用名 `trine-push`）。
+ *
+ * 页面主存储是 IndexedDB `trine/docs`；iOS Safari 偶发 IndexedDB 连接失效或
+ * 写入失败时，SW 读不到 prefs 就只能按默认全开。这里再写一份到 Cache API
+ * （与 IndexedDB 独立），SW 读 IDB 拿不到时回退到这里。失败不影响主流程。
+ */
+const PUSH_CACHE = 'trine-push';
+export const PUSH_PREFS_CACHE_PATH = '/__trine_push_prefs';
+export const PUSH_SUPERVISOR_CACHE_PATH = '/__trine_push_supervisor';
+
+/** 写一份 JSON 到 Cache Storage（供 SW 回退读取）；不可用/失败时静默 */
+export async function writePushCacheValue(path: string, value: unknown): Promise<void> {
+  try {
+    if (typeof caches === 'undefined') return;
+    const origin = typeof location === 'undefined' ? '' : location.origin;
+    const cache = await caches.open(PUSH_CACHE);
+    await cache.put(
+      `${origin}${path}`,
+      new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } }),
+    );
+  } catch {
+    // 旁路缓存：失败不打断设置流程
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 通知分类（web-only）：Service Worker 在 showNotification 之前读这份 IndexedDB
+// 决定是否展示。`push:prefs` / `push:supervisor` 和页面共用 `trine` 库的 docs
+// store（SW 里是裸 IndexedDB，见 public/sw.js），不新增协议或服务端字段。
+// ---------------------------------------------------------------------------
+export const PUSH_PREFS_KEY = 'push:prefs';
+const CATEGORIES_KEY = 'trine.push.categories';
+
+export interface PushCategoryPrefs {
+  /** 其他会话的 run_done / permission / error */
+  sessions: boolean;
+  /** 主管会话的推送 */
+  supervisor: boolean;
+}
+
+/** 老用户没存过分类时沿用「全开」，避免升级后突然收不到通知 */
+export const DEFAULT_PUSH_CATEGORIES: PushCategoryPrefs = { sessions: true, supervisor: true };
+
+const docsStore = typeof indexedDB === 'undefined' ? null : createStore('trine', 'docs');
+
+function normalizePushCategories(value: unknown): PushCategoryPrefs | null {
+  if (value === null || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  const sessions = record['sessions'];
+  const supervisor = record['supervisor'];
+  if (typeof sessions !== 'boolean' || typeof supervisor !== 'boolean') return null;
+  return { sessions, supervisor };
+}
+
+function cachePushCategories(prefs: PushCategoryPrefs): void {
+  try {
+    localStorage.setItem(CATEGORIES_KEY, JSON.stringify(prefs));
+  } catch {
+    // 隐私模式：IDB 通常还在；真不行就按本轮内存值走
+  }
+}
+
+/** 同步读本地缓存（设置页首帧、断线时用）；没有就 null */
+export function cachedPushCategories(): PushCategoryPrefs | null {
+  try {
+    return normalizePushCategories(JSON.parse(localStorage.getItem(CATEGORIES_KEY) ?? 'null'));
+  } catch {
+    return null;
+  }
+}
+
+export async function loadPushCategories(): Promise<PushCategoryPrefs> {
+  if (docsStore !== null) {
+    try {
+      const stored = normalizePushCategories(await get(PUSH_PREFS_KEY, docsStore));
+      if (stored !== null) {
+        cachePushCategories(stored);
+        return stored;
+      }
+    } catch {
+      // IDB 不可用：退回本地缓存 / 订阅状态
+    }
+  }
+  const cached = cachedPushCategories();
+  if (cached !== null) return cached;
+  return pushWanted() ? { ...DEFAULT_PUSH_CATEGORIES } : { sessions: false, supervisor: false };
+}
+
+/**
+ * 写 localStorage 缓存 + 页面/Service Worker 共用的 IndexedDB + Cache 旁路。
+ * 永不 reject：iOS Safari 上 IndexedDB 偶发失败/卡住时，页面状态仍以
+ * localStorage 缓存为准，SW 还能读 Cache 旁路；调用方不必因为一次存储错误
+ * 把开关卡在旧状态（之前 save 抛错会跳过 setCategories，表现就是按钮点不动）。
+ */
+export async function savePushCategories(prefs: PushCategoryPrefs): Promise<void> {
+  const next: PushCategoryPrefs = { sessions: prefs.sessions === true, supervisor: prefs.supervisor === true };
+  cachePushCategories(next);
+  await Promise.allSettled([
+    writePushCacheValue(PUSH_PREFS_CACHE_PATH, next),
+    (async () => {
+      if (docsStore === null) return;
+      try {
+        await Promise.race([
+          set(PUSH_PREFS_KEY, next, docsStore),
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 1500);
+          }),
+        ]);
+      } catch {
+        // IndexedDB 不可用 / 被 Safari 断开：localStorage 与 Cache 旁路已写
+      }
+    })(),
+  ]);
+}
 
 // ---------------------------------------------------------------------------
 // 会话级静音（push.mute）：总开关（订阅）之上的细粒度过滤。
@@ -83,9 +200,63 @@ export function pushSupported(): boolean {
   return (
     typeof navigator !== 'undefined' &&
     'serviceWorker' in navigator &&
+    typeof window !== 'undefined' &&
     'PushManager' in window &&
     typeof Notification !== 'undefined'
   );
+}
+
+/** iOS / iPadOS 判定（含 iPad 桌面 UA） */
+export function isIOSDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent ?? '';
+  if (/iPad|iPhone|iPod/i.test(ua)) return true;
+  const platform = (navigator as { platform?: string }).platform ?? '';
+  return platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1;
+}
+
+/** iOS 上必须从主屏幕 Web App（standalone）打开才能推送；Safari 页签里永远不行 */
+export function isIOSStandalone(): boolean {
+  if (!isIOSDevice()) return false;
+  return (navigator as { standalone?: boolean }).standalone === true;
+}
+
+export type PushSupportState = 'ok' | 'unsupported' | 'ios-not-installed';
+
+/**
+ * 推送可用性的细分状态：
+ * - ios-not-installed：iOS 但不在主屏幕 standalone Web App 里（按钮点了必失败，
+ *   要明确告诉用户先「添加到主屏幕」）；
+ * - unsupported：其他不支持推送的浏览器；
+ * - ok：可以尝试订阅。
+ */
+export function pushSupportState(): PushSupportState {
+  if (isIOSDevice() && !isIOSStandalone()) return 'ios-not-installed';
+  return pushSupported() ? 'ok' : 'unsupported';
+}
+
+/** 当前设备的真实推送状态（页面挂载 / 回到前台时探测，不注册 SW） */
+export interface PushActualState {
+  supported: boolean;
+  permission: NotificationPermission | 'unsupported';
+  subscribed: boolean;
+}
+
+export async function probePushState(): Promise<PushActualState> {
+  const supported = pushSupported();
+  const permission: NotificationPermission | 'unsupported' =
+    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission;
+  if (!supported || permission !== 'granted') {
+    return { supported, permission, subscribed: false };
+  }
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (!reg) return { supported, permission, subscribed: false };
+    const sub = await reg.pushManager.getSubscription();
+    return { supported, permission, subscribed: sub !== null };
+  } catch {
+    return { supported, permission, subscribed: false };
+  }
 }
 
 /** 本地开关是否开着（真实状态以权限+订阅为准，这里只是「用户想要」） */
@@ -97,17 +268,50 @@ export function pushWanted(): boolean {
   }
 }
 
+/** 微信/浏览器等 WebView 场景下 register 正常；等 SW 激活再订阅，避免首击 InvalidStateError */
 async function ensureSW(): Promise<ServiceWorkerRegistration> {
-  return navigator.serviceWorker.register(SW_URL);
+  const reg = await navigator.serviceWorker.register(SW_URL);
+  const ready = navigator.serviceWorker.ready;
+  if (ready === undefined) return reg;
+  try {
+    return await Promise.race([
+      ready,
+      new Promise<ServiceWorkerRegistration>((resolve) => {
+        setTimeout(() => resolve(reg), 3000);
+      }),
+    ]);
+  } catch {
+    return reg;
+  }
 }
 
 export type PushToggleResult =
   | { ok: true }
   | { ok: false; error: string };
 
-/** 打开通知：权限 → 订阅 → 上报。失败时把本地开关还原为关。 */
+/**
+ * 读取订阅绑定的 VAPID 公钥。标准字段是 `sub.options.applicationServerKey`；
+ * 老实现直接读 `sub.applicationServerKey`（规范里没有，永远 undefined）导致
+ * 每次点「开启」都误判公钥不一致 → unsubscribe + 重新 subscribe（iOS 上重订
+ * 容易失败/换端点）。读不到时返回 null，调用方保留现有订阅而不是盲目重订。
+ */
+export function subscriptionVapidKey(sub: PushSubscription | null): string | null {
+  if (sub === null) return null;
+  const widened = sub as unknown as {
+    options?: { applicationServerKey?: ArrayBuffer | null };
+    applicationServerKey?: ArrayBuffer | null;
+  };
+  const key = widened.options?.applicationServerKey ?? widened.applicationServerKey ?? null;
+  return bytesToUrlBase64(key);
+}
+
+/** 打开通知：权限 → 订阅 → 上报。 */
 export async function enablePush(client: TrineClient | null): Promise<PushToggleResult> {
-  if (!pushSupported()) {
+  const support = pushSupportState();
+  if (support === 'ios-not-installed') {
+    return { ok: false, error: 'iOS 需从 Safari「添加到主屏幕」后，从主屏幕打开再开启通知' };
+  }
+  if (support !== 'ok') {
     return { ok: false, error: '此浏览器或系统不支持推送（iOS 需 16.4+ 并从 Safari 添加到主屏幕）' };
   }
   if (!client) return { ok: false, error: '未连接' };
@@ -126,12 +330,9 @@ export async function enablePush(client: TrineClient | null): Promise<PushToggle
     const reg = await ensureSW();
     let sub = await reg.pushManager.getSubscription();
     const want = urlBase64ToBytes(vapid);
-    // lib.dom 的 PushSubscription 类型没跟上 applicationServerKey（新字段），取值时拓宽
-    const appKey = (sub as { applicationServerKey?: ArrayBuffer | null } | null)
-      ?.applicationServerKey ?? null;
-    const have = sub ? bytesToUrlBase64(appKey) : null;
-    if (sub && have !== vapid) {
-      // VAPID 公钥变了（服务端换库重建）：旧订阅解不开新密文，重订
+    const have = subscriptionVapidKey(sub);
+    if (sub && have !== null && have !== vapid) {
+      // 确实读到了不同的公钥（服务端换库重建）：旧订阅解不开新密文，重订
       await sub.unsubscribe();
       sub = null;
     }

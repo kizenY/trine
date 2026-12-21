@@ -283,12 +283,30 @@
   }
 }
 
+/* 减动效：只停掉持续动画与位移动画，保留颜色 / 透明度等非运动反馈。
+   进出场动画（tw-animate / Radix / sonner）用 0.01ms 瞬时完成而不是删掉，
+   避免动画不跑时留下 opacity: 0 的残留。 */
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
+  .animate-spin,
+  .animate-ping,
+  .animate-pulse,
+  .animate-bounce,
+  .sonner-loading-bar {
+    animation: none !important;
+  }
+  .animate-in,
+  .animate-out,
+  [data-sonner-toast],
+  [data-sonner-toast]::before,
+  [data-sonner-toast]::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
+  }
+  [class~='transition'],
+  [class~='transition-all'],
+  [class~='transition-transform'],
+  [class~='transition-[width]'],
+  [class~='transition-[grid-template-rows,opacity]'] {
     transition-duration: 0.01ms !important;
   }
 }

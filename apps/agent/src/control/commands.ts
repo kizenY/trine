@@ -34,6 +34,7 @@ export type Subcommand =
       prompt: string;
       engine?: 'claude' | 'codex';
       model?: string;
+      effort?: string;
       permissionMode?: 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
       engineMode?: 'read-only' | 'workspace' | 'full';
     }
@@ -163,6 +164,7 @@ async function runOnline(command: Subcommand, client: ControlClient, io: Command
         prompt: command.prompt,
         ...(command.engine === undefined ? {} : { engine: command.engine }),
         ...(command.model === undefined ? {} : { model: command.model }),
+        ...(command.effort === undefined ? {} : { effort: command.effort }),
         ...(command.permissionMode === undefined ? {} : { permissionMode: command.permissionMode }),
         ...(command.engineMode === undefined ? {} : { engineMode: command.engineMode }),
       });

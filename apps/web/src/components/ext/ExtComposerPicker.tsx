@@ -77,6 +77,7 @@ export function ExtComposerPicker({
       <div className="px-3 pb-1.5">
         <Input
           value={query}
+          aria-label="搜索扩展条目"
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Escape') {

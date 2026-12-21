@@ -161,7 +161,7 @@ function AttachmentCard({
       )}
     >
       <span className="text-text-3 shrink-0">
-        {state.kind === 'loading' ? <LoaderCircleIcon className="size-4 animate-spin" /> : icon}
+        {state.kind === 'loading' ? <LoaderCircleIcon className="size-4 motion-safe:animate-spin" /> : icon}
       </span>
       <span className="min-w-0">
         <span className="text-text block truncate text-[12.5px]">{att.name}</span>

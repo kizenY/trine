@@ -239,6 +239,9 @@ export type ContextRefreshResult = Extract<AgentToClientEvent, { type: 'session.
 /** `machine.usage.response`（ok 为 false 也照常返回，由调用方展示原因） */
 export type UsageRefreshResult = Extract<AgentToClientEvent, { type: 'machine.usage.response' }>;
 
+/** `machine.usage.stats.response`（ok 为 false 也照常返回，由调用方展示原因） */
+export type UsageStatsResult = Extract<AgentToClientEvent, { type: 'machine.usage.stats.response' }>;
+
 /** `machine.agent.restart.response`（ok 为 false 也照常返回，由调用方展示原因） */
 export type AgentRestartResult = Extract<AgentToClientEvent, { type: 'machine.agent.restart.response' }>;
 
@@ -2096,6 +2099,16 @@ export class TrineClient {
   async refreshUsage(machineId: string): Promise<UsageRefreshResult> {
     const res = await this.request(machineId, { type: 'machine.usage.request' }, { timeoutMs: USAGE_REFRESH_TIMEOUT_MS });
     if (res.type !== 'machine.usage.response') throw new Error(`意外的应答 ${res.type}`);
+    return res;
+  }
+
+  /**
+   * 取本机用量统计（agent >= 0.34.0，调用方先做能力探测）。应答只回本设备；
+   * 业务失败不抛（ok: false 带 error），发不出去 / 超时才抛。
+   */
+  async usageStats(machineId: string): Promise<UsageStatsResult> {
+    const res = await this.request(machineId, { type: 'machine.usage.stats.request' }, { timeoutMs: 20_000 });
+    if (res.type !== 'machine.usage.stats.response') throw new Error(`意外的应答 ${res.type}`);
     return res;
   }
 

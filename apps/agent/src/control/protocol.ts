@@ -64,6 +64,7 @@ export const ControlRequestSchema = z.discriminatedUnion('op', [
     prompt: z.string().max(4000),
     engine: z.enum(['claude', 'codex']).optional(),
     model: z.string().min(1).max(256).optional(),
+    effort: z.string().min(1).max(32).optional(),
     permissionMode: z.enum(['default', 'acceptEdits', 'plan', 'bypassPermissions']).optional(),
     engineMode: z.enum(['read-only', 'workspace', 'full']).optional(),
   }),

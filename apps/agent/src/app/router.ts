@@ -103,6 +103,7 @@ import type {
   FsErrorCode,
   HistoryItem,
   MachineInfo,
+  MachineUsageStats,
   PermissionMode,
   McpServerStatus,
   RewindMode,
@@ -198,6 +199,7 @@ const MACHINE_LEVEL_TYPES = new Set<ClientToAgentEvent['type']>([
   'machine.engine.restart.request',
   'machine.engine.autoupdate.set',
   'machine.usage.request',
+  'machine.usage.stats.request',
   'machine.agent.restart.request',
   'machine.stats.request',
   'cwd.list.request',
@@ -350,6 +352,8 @@ export interface RouterDeps {
   restartAgent?: (action: 'schedule' | 'now' | 'cancel') => Promise<RestartOutcome>;
   /** 资源数据（machine.stats.request，见 machine-stats.ts）。不给 = 不支持（测试） */
   machineStats?: Pick<MachineStatsWatcher, 'request'>;
+  /** 本机用量统计（machine.usage.stats.request，见 usage-stats.ts）。不给 = 不支持（测试） */
+  usageStats?: { snapshot: () => Promise<MachineUsageStats> };
   /** listSessions 查不到模型时的兜底 */
   defaultModel: string;
   now?: () => number;
@@ -1817,6 +1821,13 @@ export class Router {
         void task.finally(() => this.#background.delete(task));
         return;
       }
+      case 'machine.usage.stats.request': {
+        // 不 await：增量扫描转录可能花一小段预算，别堵机器级链
+        const task = this.#runUsageStats(event.reqId, sender.deviceId);
+        this.#background.add(task);
+        void task.finally(() => this.#background.delete(task));
+        return;
+      }
       case 'machine.agent.restart.request': {
         // 不 await：预检要跑 bun install，别堵机器级链
         const task = this.#runAgentRestart(event.reqId, event.action);
@@ -2290,6 +2301,30 @@ export class Router {
       ok: outcome.ok,
       ...(outcome.ok ? {} : { error: { code: outcome.code, message: outcome.message } }),
     });
+  }
+
+  /** 本机用量统计应答：只发给请求设备 */
+  async #runUsageStats(reqId: string, deviceId: string): Promise<void> {
+    try {
+      if (this.#deps.usageStats === undefined) {
+        this.#deps.emitter.emit(
+          { type: 'machine.usage.stats.response', reqId, ok: false, error: { code: 'failed', message: 'agent 不支持用量统计' } },
+          null,
+          { to: deviceId },
+        );
+        return;
+      }
+      const stats = await this.#deps.usageStats.snapshot();
+      this.#deps.emitter.emit({ type: 'machine.usage.stats.response', reqId, ok: true, stats }, null, { to: deviceId });
+    } catch (err) {
+      const message = `agent 读取用量统计出错：${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
+      this.#log(`[router] ${message}`);
+      this.#deps.emitter.emit(
+        { type: 'machine.usage.stats.response', reqId, ok: false, error: { code: 'failed', message } },
+        null,
+        { to: deviceId },
+      );
+    }
   }
 
   // -------------------------------------------------------------------------

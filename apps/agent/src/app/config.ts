@@ -5,6 +5,7 @@
  * 多一个文件格式就多一份「到底哪个生效」的困惑。argv 只覆盖几个启动时
  * 常用的开关（--pair / --server / --home / --name / --claude-bin），其余走 env。
  */
+import { CLAUDE_EFFORT_LEVELS } from '@trine/core';
 import { assertEnrollmentUrl, httpBase } from '@trine/core/net';
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -105,7 +106,7 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
       trine-agent ext <list | add DIR | remove ID | reload [ID] | validate DIR | test ID OP [...]> [--home DIR]
       trine-agent restart [--now] [--note TEXT] [--continue PROMPT] [--session ID] [--home DIR]
       trine-agent restart cancel [--home DIR]
-      trine-agent session new --cwd DIR --prompt TEXT [--engine claude|codex] [--model M] [--permission-mode MODE] [--engine-mode MODE] [--home DIR]
+      trine-agent session new --cwd DIR --prompt TEXT [--engine claude|codex] [--model M] [--effort LEVEL] [--permission-mode MODE] [--engine-mode MODE] [--home DIR]
       trine-agent session send --id SESSION (--text TEXT | --text-file PATH) [--home DIR]
 
   --enroll        未注册时从隐藏终端输入（或 stdin 一行）读取短期邀请，不保存
@@ -142,6 +143,7 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
     --prompt TEXT   首条消息
     --engine claude|codex  引擎，默认 claude
     --model M       模型；省略用 agent 自己的默认模型
+    --effort LEVEL  推理强度（low/medium/high/xhigh/max）；省略用引擎默认
     --permission-mode MODE  Claude 权限模式（default/acceptEdits/plan/bypassPermissions），默认 default
     --allow-bypass-permissions  permission-mode=bypassPermissions 时必须显式加这个开关
     --engine-mode MODE     Codex 权限模式（read-only/workspace/full），仅 --engine codex 时用
@@ -220,7 +222,7 @@ export function parseSubcommand(
     }
     if (
       isSession &&
-      ['--cwd', '--prompt', '--engine', '--model', '--permission-mode', '--engine-mode', '--id', '--text', '--text-file'].includes(
+      ['--cwd', '--prompt', '--engine', '--model', '--effort', '--permission-mode', '--engine-mode', '--id', '--text', '--text-file'].includes(
         arg,
       )
     ) {
@@ -303,6 +305,10 @@ export function parseSubcommand(
       if (engineMode !== undefined && !['read-only', 'workspace', 'full'].includes(engineMode)) {
         throw new ConfigError('--engine-mode 只能是 read-only / workspace / full');
       }
+      const effort = sessionFlags.effort;
+      if (effort !== undefined && !(CLAUDE_EFFORT_LEVELS as readonly string[]).includes(effort)) {
+        throw new ConfigError(`--effort 只能是 ${CLAUDE_EFFORT_LEVELS.join(' / ')}`);
+      }
       command = {
         name: 'session.new',
         // cwd 在这里解析成绝对路径：控制通道那头的 agent 不知道本终端的 cwd
@@ -310,6 +316,7 @@ export function parseSubcommand(
         prompt,
         ...(engine === undefined ? {} : { engine: engine as 'claude' | 'codex' }),
         ...(sessionFlags.model === undefined ? {} : { model: sessionFlags.model }),
+        ...(effort === undefined ? {} : { effort }),
         ...(permissionMode === undefined
           ? {}
           : { permissionMode: permissionMode as 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions' }),

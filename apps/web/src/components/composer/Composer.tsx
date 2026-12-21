@@ -55,6 +55,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button.tsx';
 import { useIsDesktop, useMediaQuery } from '@/components/shell/use-media-query.ts';
 import { cn } from '@/lib/utils.ts';
+import { isImeConfirming } from '@/lib/ime.ts';
 import type { DraftAttachment } from '@/lib/attachment-model.ts';
 import { AttachmentStrip } from './AttachmentStrip.tsx';
 import { IS_MAC, isSendKey, sendKeyLabel, TOUCH_QUERY, type SendKey } from './composer-keys.ts';
@@ -283,7 +284,7 @@ export function Composer({
         setActiveIndex((i) => moveSlashIndex(i, -1, items.length));
         return;
       }
-      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      if (e.key === 'Enter' && !e.shiftKey && !isImeConfirming(e)) {
         e.preventDefault();
         const item = items[activeIndex];
         if (item !== undefined) pick(item);

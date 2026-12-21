@@ -862,6 +862,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'machine.engine.restart.response':
     case 'machine.engine.autoupdate.response':
     case 'machine.usage.response':
+    case 'machine.usage.stats.response':
     case 'machine.agent.restart.response':
     case 'machine.stats':
     case 'cwd.list.response':

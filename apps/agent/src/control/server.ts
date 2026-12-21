@@ -52,6 +52,7 @@ export interface ControlHost {
     prompt: string;
     engine?: 'claude' | 'codex';
     model?: string;
+    effort?: string;
     permissionMode?: string;
     engineMode?: string;
   }) => Promise<{
@@ -325,6 +326,7 @@ export class ControlServer {
             prompt: request.prompt,
             ...(request.engine === undefined ? {} : { engine: request.engine }),
             ...(request.model === undefined ? {} : { model: request.model }),
+            ...(request.effort === undefined ? {} : { effort: request.effort }),
             ...(request.permissionMode === undefined ? {} : { permissionMode: request.permissionMode }),
             ...(request.engineMode === undefined ? {} : { engineMode: request.engineMode }),
           });

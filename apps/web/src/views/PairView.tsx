@@ -140,6 +140,9 @@ export function PairView(): React.JSX.Element {
             <div className="flex flex-col gap-2">
               <Textarea
                 data-testid="pair-code"
+                aria-label="配对码"
+                aria-invalid={codeError !== null ? true : undefined}
+                aria-describedby={codeError !== null ? 'pair-code-error' : undefined}
                 className="min-h-20 font-mono text-xs"
                 placeholder="trine1:…"
                 value={code}
@@ -161,7 +164,7 @@ export function PairView(): React.JSX.Element {
                 )}
               </div>
               {codeError !== null && (
-                <p data-testid="pair-code-error" className="text-red text-xs">
+                <p id="pair-code-error" role="alert" data-testid="pair-code-error" className="text-red text-xs">
                   {codeError}
                 </p>
               )}
@@ -236,7 +239,7 @@ export function PairView(): React.JSX.Element {
               {phase === 'verifying' && (
                 <span className="text-text-3">（第 {snap.attempts} 次探测）</span>
               )}
-              {snap.error !== null && <div className="text-red mt-1">{snap.error}</div>}
+              {snap.error !== null && <div role="alert" className="text-red mt-1">{snap.error}</div>}
               {completing !== null && <div className="text-text-2 mt-1">{completing}</div>}
             </div>
           )}

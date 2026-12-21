@@ -175,8 +175,9 @@ export function Layout(): React.JSX.Element {
   }
   if (leader.state === 'follower') return <LeaderOverlay />;
 
-  // 配对页在两种布局下都独占整页——还没有机器，侧栏是空的，没有意义
-  const soloRoute = location.pathname === '/pair' || !paired;
+  // 配对页在两种布局下都独占整页——还没有机器，侧栏是空的，没有意义。
+  // 助手模式同理：要的就是「只有收件箱 + 输入框」，PC 上也走窄屏外壳，不渲染侧栏。
+  const soloRoute = location.pathname === '/pair' || location.pathname === '/assistant' || !paired;
 
   const content = (
     <>

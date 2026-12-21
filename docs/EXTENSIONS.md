@@ -145,6 +145,8 @@ Effect   = { type: 'prompt.insert', text }                        // 插入输�
          | { type: 'copy', text }                                 // 复制（本设备执行）
          | { type: 'refresh' }                                    // 刷新视图（本设备执行）
          | { type: 'files.open', path, dir?: boolean }            // 打开文件 / 浏览目录（本设备执行，需特性协商）
+         | { type: 'speak', text, rate? }                         // 本地语音播报（本设备执行，需特性协商；rate 0.5–2）
+         | { type: 'speak.stop' }                                // 停止播报（本设备执行，需特性协商）
          | { type: 'prompt.send', text }                          // 发给当前会话（agent 执行）
          | { type: 'session.create', prompt, cwd?, title?, links? } // 新建会话并发送（agent 执行）
          | { type: 'links.add', links: { ref, label }[] }         // agent 执行
@@ -171,14 +173,15 @@ Effect   = { type: 'prompt.insert', text }                        // 插入输�
 
 ## 特性协商
 
-有些效果只有新版本的 web 会执行（目前只有 `files.open`）。为了不让旧 web 收到它不认识的内容
-（旧 web 会把整份视图判为无效），这类效果要经过协商：
+有些效果只有新版本的 web 会执行（目前有 `files.open`、`speak` / `speak.stop`）。为了不让旧 web
+收到它不认识的内容（旧 web 会把整份视图判为无效），这类效果要经过协商：
 
 1. agent 在 `machine.info.extensions.features` 里列出自己支持的特性。web 在 `ext.read`（读取、订阅与
    每次续租）和 `ext.action.prepare` 里声明自己能执行、且 agent 列出了的特性，并带上页面实例 id。
 2. agent 取 **web 声明 ∩ agent 支持 ∩ 贡献点能执行** 作为有效特性集，缺省为空。
-   `files.open` 只在会话内的 `sessionPanel` 能执行；`workspacePanel`（没有会话）、`composerAction`、
-   `newSession`、`linkPicker` 一律不含。web 不在会话页、或 agent 不支持文件查看时也不声明。
+   `files.open` 只在会话内的 `sessionPanel` 能执行；`speak` / `speak.stop` 是页面级效果（不绑会话），
+   `sessionPanel` 与 `workspacePanel` 都能执行。`composerAction`、`newSession`、`linkPicker`、
+   `sessionBadge` 一律不含这些特性。web 不在会话页、或 agent 不支持文件查看时也不声明。
 3. 有效特性集随读取、订阅、动作令牌保存（点击时再与发起设备此刻的声明取交集，只会收窄），
    并作为输入里的 `context.features` 传给扩展；`invoke` 的 `action` op 拿到的是令牌里的那一份。
    读取缓存的键包含输入，所以不同特性集的结果互不复用；应答也带回有效集，web 按它分开缓存，

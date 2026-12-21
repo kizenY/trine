@@ -35,6 +35,21 @@ describe('negotiateExtFeatures', () => {
     expect(effectsAllowedBy([{ type: 'prompt.insert' }, { type: 'copy' }], [])).toBe(true);
     expect(effectsAllowedBy([{ type: 'prompt.insert' }, { type: 'files.open' }], [])).toBe(false);
     expect(effectsAllowedBy([{ type: 'files.open' }], ['files.open'])).toBe(true);
+    expect(effectsAllowedBy([{ type: 'speak' }], [])).toBe(false);
+    expect(effectsAllowedBy([{ type: 'speak.stop' }], [])).toBe(false);
+    expect(effectsAllowedBy([{ type: 'speak' }], ['speak'])).toBe(true);
+    expect(effectsAllowedBy([{ type: 'speak.stop' }], ['speak'])).toBe(true);
+  });
+
+  test('speak：会话面板与工作区面板都可用，编辑 / 关联入口不可用', () => {
+    expect(negotiateExtFeatures(['speak'], EXT_FEATURES, 'sessionPanel')).toEqual(['speak']);
+    expect(negotiateExtFeatures(['speak'], EXT_FEATURES, 'workspacePanel')).toEqual(['speak']);
+    for (const point of ['composerAction', 'newSession', 'linkPicker', 'sessionBadge'] as const) {
+      expect(negotiateExtFeatures(['speak'], EXT_FEATURES, point)).toEqual([]);
+    }
+    // files.open 仍然只在会话面板；两个特性一起声明时按 EXT_FEATURES 的顺序
+    expect(negotiateExtFeatures(['speak', 'files.open'], EXT_FEATURES, 'sessionPanel')).toEqual(['files.open', 'speak']);
+    expect(negotiateExtFeatures(['speak', 'files.open'], EXT_FEATURES, 'workspacePanel')).toEqual(['speak']);
   });
 
   test('actionAllowedBy：invoke.requires 事先声明的特性也要在有效集里', () => {
@@ -57,6 +72,17 @@ describe('files.open 效果', () => {
     expect(ExtLocalEffectSchema.safeParse({ type: 'files.open', path: '/w/a\0.md' }).success).toBe(false);
     expect(ExtLocalEffectSchema.safeParse({ type: 'files.open', path: `/${'a'.repeat(EXT_LIMITS.path)}` }).success).toBe(false);
     expect(ExtLocalEffectSchema.safeParse({ type: 'files.open', path: `/${'a'.repeat(EXT_LIMITS.path - 1)}` }).success).toBe(true);
+  });
+});
+
+describe('speak 效果', () => {
+  test('文本必填、语速 0.5–2；speak.stop 不带参数', () => {
+    expect(ExtLocalEffectSchema.safeParse({ type: 'speak', text: '你好' }).success).toBe(true);
+    expect(ExtLocalEffectSchema.safeParse({ type: 'speak', text: '你好', rate: 1.2 }).success).toBe(true);
+    expect(ExtLocalEffectSchema.safeParse({ type: 'speak', text: '你好', rate: 0.4 }).success).toBe(false);
+    expect(ExtLocalEffectSchema.safeParse({ type: 'speak', text: '你好', rate: 2.1 }).success).toBe(false);
+    expect(ExtLocalEffectSchema.safeParse({ type: 'speak', text: '' }).success).toBe(false);
+    expect(ExtLocalEffectSchema.safeParse({ type: 'speak.stop' }).success).toBe(true);
   });
 });
 

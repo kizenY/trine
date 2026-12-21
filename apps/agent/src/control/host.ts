@@ -37,7 +37,7 @@ export function agentControlHost(app: AgentApp): ControlHost {
       cancel: () => app.cancelRestart(),
       pending: () => app.machineInfo().restart?.pending,
     },
-    createSession: async ({ cwd, prompt, engine, model, permissionMode, engineMode }) => {
+    createSession: async ({ cwd, prompt, engine, model, effort, permissionMode, engineMode }) => {
       // 复用 Web 端建会话的同一条内部路径（router.extHost().createSession）。
       // ext / links 走空值：命令行建会话没有扩展关联，其余（首条消息、标题）与网页一致。
       const result = await app.router.extHost().createSession({
@@ -46,6 +46,7 @@ export function agentControlHost(app: AgentApp): ControlHost {
         permissionMode: (permissionMode ?? 'default') as PermissionMode,
         ...(engine === undefined ? {} : { engine }),
         ...(engineMode === undefined ? {} : { engineMode }),
+        ...(effort === undefined ? {} : { effort }),
         ext: '',
         links: [],
         prompt,

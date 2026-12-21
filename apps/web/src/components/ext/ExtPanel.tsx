@@ -7,12 +7,13 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { BlocksIcon, RefreshCwIcon } from 'lucide-react';
-import type { ExtCatalogItem, ExtFilesOpenEffect, ExtWireAction, ExtWireItem, SessionMeta } from '@trine/core';
+import type { ExtCatalogItem, ExtFilesOpenEffect, ExtSpeakEffect, ExtWireAction, ExtWireItem, SessionMeta } from '@trine/core';
 import { Button } from '@/components/ui/button.tsx';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet.tsx';
 import { useIsDesktop } from '@/components/shell/use-media-query.ts';
 import { useClient, useTrine } from '@/app/runtime.ts';
 import { extensionsFor, webExtFeatures } from '@/lib/ext-model.ts';
+import { speak, speechSupported, stopSpeech } from '@/lib/speech.ts';
 import { cn } from '@/lib/utils.ts';
 import { ExtBadgeChip, ExtView } from './ExtView.tsx';
 import { updateLinks, useExtAction, useExtCatalog, useExtRead } from './use-ext.ts';
@@ -165,7 +166,7 @@ export function ExtPanelSheet({
   );
 }
 
-function PanelBody({
+export function PanelBody({
   ext,
   machineId,
   sessionId,
@@ -173,6 +174,7 @@ function PanelBody({
   meta,
   onInsert,
   getFilesOpen,
+  tapToSpeak,
 }: {
   ext: ExtCatalogItem;
   machineId: string;
@@ -182,19 +184,31 @@ function PanelBody({
   onInsert?: (text: string) => void;
   /** 当前的 files.open 执行器（getter）；给了才声明 files.open */
   getFilesOpen?: () => ((effect: ExtFilesOpenEffect) => void) | undefined;
+  /** 点条目标题直接播报（助手模式：手机上一眼一按就能听，不必再找「朗读」按钮） */
+  tapToSpeak?: boolean;
 }): React.JSX.Element {
   const client = useClient();
   const point = sessionId !== undefined ? 'sessionPanel' : 'workspacePanel';
   const agentFeatures = useTrine((s) => s.machines[machineId]?.info?.extensions?.features);
   const hasFilesOpen = getFilesOpen !== undefined;
+  // 浏览器有语音合成就提供 speak 处理器：会话面板和工作区面板都声明 speak（页面级效果，不绑会话）
+  const speech = useMemo<{ speak?: (effect: ExtSpeakEffect) => void; speakStop?: () => void }>(
+    () => (speechSupported() ? { speak, speakStop: stopSpeech } : {}),
+    [],
+  );
   const features = useMemo(
-    () => webExtFeatures(point, hasFilesOpen ? { filesOpen: true } : {}, agentFeatures),
-    [point, hasFilesOpen, agentFeatures],
+    () =>
+      webExtFeatures(
+        point,
+        { ...(hasFilesOpen ? { filesOpen: true } : {}), ...(speech.speak === undefined ? {} : { speak: true }) },
+        agentFeatures,
+      ),
+    [point, hasFilesOpen, speech, agentFeatures],
   );
   const read = useExtRead(
     sessionId !== undefined
       ? { machineId, ext: ext.id, op: 'view', point: 'sessionPanel', targetSessionId: sessionId, features }
-      : { machineId, ext: ext.id, op: 'view', point: 'workspacePanel', cwd: cwd ?? '' },
+      : { machineId, ext: ext.id, op: 'view', point: 'workspacePanel', cwd: cwd ?? '', features },
     { watch: true },
   );
   const sessions = useTrine((s) => s.sessions[machineId]) ?? EMPTY_SESSIONS;
@@ -217,6 +231,7 @@ function PanelBody({
         refresh: read.refresh,
         features,
         ...(getFilesOpen === undefined ? {} : { filesOpen: getFilesOpen }),
+        ...(speech.speak === undefined ? {} : { speak: speech.speak, speakStop: speech.speakStop }),
       },
     ).finally(() => setBusy(null));
   };
@@ -256,6 +271,21 @@ function PanelBody({
           {...(sessionId === undefined ? {} : { onToggleLink })}
           onAction={onAction}
           busyAction={busy}
+          {...(tapToSpeak === true && speech.speak !== undefined
+            ? {
+                onItemTap: (item: ExtWireItem) => {
+                  const play = item.actions?.find((a) => a.local?.some((e) => e.type === 'speak'));
+                  if (play !== undefined) {
+                    onAction(play, item);
+                    return;
+                  }
+                  // 旧 agent 不协商 speak（视图里没有朗读动作）时本地兜底：条目文字已经是
+                  // 读到的全文，直接在本机播报，不需要 agent 重启或新的数据接口。
+                  const text = (item.detail ?? item.title).trim();
+                  if (text !== '') speech.speak?.({ type: 'speak', text });
+                },
+              }
+            : {})}
         />
       )}
     </div>

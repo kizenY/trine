@@ -2,14 +2,44 @@
   "name": "trine",
   "short_name": "trine",
   "description": "Claude Code 远程操控客户端",
-  "start_url": "/",
+  "id": "/",
+  "start_url": "/assistant",
   "scope": "/",
   "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
   "launch_handler": {
     "client_mode": ["focus-existing", "navigate-existing"]
   },
   "handle_links": "preferred",
   "orientation": "portrait-primary",
+  "shortcuts": [
+    {
+      "name": "助手",
+      "short_name": "助手",
+      "description": "主管收件箱 + 文本回复",
+      "url": "/assistant",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "全部会话",
+      "short_name": "会话",
+      "description": "打开 trine 主界面",
+      "url": "/",
+      "icons": [
+        {
+          "src": "/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ],
   "lang": "zh-CN",
   "background_color": "#12181F",
   "theme_color": "#12181F",

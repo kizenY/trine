@@ -104,7 +104,7 @@ export function ExtNewSessionPicker({
           ))}
         </div>
       )}
-      <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索" className="h-7 text-[12.5px]" />
+      <Input value={query} aria-label="搜索扩展条目" onChange={(e) => setQuery(e.target.value)} placeholder="搜索" className="h-7 text-[12.5px]" />
       <ul className="border-border max-h-48 overflow-y-auto rounded-[9px] border p-1">
         {cwd === '' && <li className="text-text-3 px-2.5 py-1.5 text-[12.5px]">先选工作目录</li>}
         {cwd !== '' && read.response === undefined && read.failure === undefined && (

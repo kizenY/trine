@@ -15,7 +15,7 @@ import type {
   SessionMessage,
   SlashCommand as SdkSlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { ClientToAgentEvent, PermissionMode, SessionState } from '@trine/core';
+import type { ClientToAgentEvent, MachineUsageStats, PermissionMode, SessionState } from '@trine/core';
 import { sodiumReady } from '@trine/core/crypto';
 import { AttachmentStore, type PreparedInput } from '../bridge/attachments.ts';
 import { FileAccess } from '../files/access.ts';
@@ -243,6 +243,8 @@ async function makeHarness(options: {
   refreshUsage?: () => Promise<PlanUsageRefreshOutcome>;
   /** 注入资源订阅；省略 = router 忽略 machine.stats.request */
   machineStats?: RouterDeps['machineStats'];
+  /** 注入用量统计；省略 = router 回「不支持」 */
+  usageStats?: RouterDeps['usageStats'];
   /** 注入斜杠命令探测；省略 = 不注入 probe（router 回空数组） */
   probeCommands?: (cwd: string) => Promise<SdkSlashCommand[]>;
   /** 附件存储；省略 = 不启用附件 */
@@ -352,6 +354,7 @@ async function makeHarness(options: {
     ...(options.restartEngine === undefined ? {} : { restartEngine: options.restartEngine }),
     ...(options.setAutoUpdate === undefined ? {} : { setAutoUpdate: options.setAutoUpdate }),
     ...(options.machineStats === undefined ? {} : { machineStats: options.machineStats }),
+    ...(options.usageStats === undefined ? {} : { usageStats: options.usageStats }),
     now,
     log: (l) => logs.push(l),
     setTimeoutImpl: (fn, ms) => {
@@ -1263,6 +1266,50 @@ describe('Router · 路由表（机器级）', () => {
     await none.router.handle({ type: 'machine.usage.request', ...c2a(), reqId: 'r4' }, phone);
     await none.router.idle();
     expect(none.byType('machine.usage.response')[0]).toMatchObject({ ok: false, error: { code: 'failed' } });
+  });
+
+  test('machine.usage.stats.request：链外执行、只回请求设备；抛错 / 不支持回 failed', async () => {
+    const zero = { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0 };
+    const stats: MachineUsageStats = {
+      generatedAt: 1,
+      today: zero,
+      last7: zero,
+      last30: zero,
+      days: [],
+      byModel: [],
+      scanning: false,
+      pendingFiles: 0,
+    };
+    let release!: (s: MachineUsageStats) => void;
+    const h = await makeHarness({ usageStats: { snapshot: () => new Promise<MachineUsageStats>((r) => (release = r)) } });
+    await h.router.handle({ type: 'machine.usage.stats.request', ...c2a(), reqId: 'u1' }, phone);
+    await h.router.handle({ type: 'session.list.request', ...c2a(), reqId: 'l1' }, phone);
+    expect(h.byType('session.list.response')).toHaveLength(1);
+    release(stats);
+    await h.router.idle();
+    const [sent] = h.events.filter((e) => e.event.type === 'machine.usage.stats.response');
+    expect(sent!.scope).toBeNull();
+    expect(sent!.to).toBe('phone');
+    expect(sent!.event).toMatchObject({ reqId: 'u1', ok: true, stats });
+
+    const thrown = await makeHarness({
+      usageStats: {
+        snapshot: async () => {
+          throw new Error('boom');
+        },
+      },
+    });
+    await thrown.router.handle({ type: 'machine.usage.stats.request', ...c2a(), reqId: 'u2' }, phone);
+    await thrown.router.idle();
+    expect(thrown.byType('machine.usage.stats.response')[0]).toMatchObject({
+      ok: false,
+      error: { code: 'failed', message: expect.stringContaining('boom') },
+    });
+
+    const none = await makeHarness();
+    await none.router.handle({ type: 'machine.usage.stats.request', ...c2a(), reqId: 'u3' }, phone);
+    await none.router.idle();
+    expect(none.byType('machine.usage.stats.response')[0]).toMatchObject({ ok: false, error: { code: 'failed' } });
   });
 
   test('machine.stats.request：带发起设备与 watch 交给 watcher，链外执行；不支持时忽略', async () => {

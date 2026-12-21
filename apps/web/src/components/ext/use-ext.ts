@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
-import type { ExtCatalogItem, ExtFeature, ExtFilesOpenEffect, ExtLocalEffect, ExtPlan, ExtPoint, ExtRecord } from '@trine/core';
+import type { ExtCatalogItem, ExtFeature, ExtFilesOpenEffect, ExtLocalEffect, ExtPlan, ExtPoint, ExtRecord, ExtSpeakEffect } from '@trine/core';
 import { useClient, useTrine } from '@/app/runtime.ts';
 import { copyText } from '@/lib/clipboard.ts';
 import type { TrineClient } from '@/lib/client.ts';
@@ -349,6 +349,9 @@ export interface ActionContext {
    * 在处理器已经没了之后才回来，执行时按那一刻的能力判断。
    */
   filesOpen?: () => ((effect: ExtFilesOpenEffect) => void) | undefined;
+  /** 语音播报 / 停止（speak / speak.stop）；浏览器支持时由面板提供 */
+  speak?: (effect: ExtSpeakEffect) => void;
+  speakStop?: () => void;
 }
 
 /** 执行一个视图动作（local 或 token） */
@@ -390,6 +393,8 @@ export function useExtAction(): (action: { local?: readonly ExtLocalEffect[]; to
               copy: copyWithToast,
               refresh: ctx.refresh,
               ...(filesOpen === undefined ? {} : { filesOpen }),
+              ...(ctx.speak === undefined ? {} : { speak: ctx.speak }),
+              ...(ctx.speakStop === undefined ? {} : { speakStop: ctx.speakStop }),
             };
           },
           stillHere: () => filesOpenTarget(origin, window.location.pathname) === 'open',

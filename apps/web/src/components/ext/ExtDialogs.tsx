@@ -300,7 +300,7 @@ function LinkPickerBody({ request, ext, multiple }: { request: LinkPickerRequest
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
-      <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索" className="h-8" />
+      <Input value={query} aria-label="搜索可关联条目" onChange={(e) => setQuery(e.target.value)} placeholder="搜索" className="h-8" />
       <div className="flex max-h-[50dvh] flex-col gap-1 overflow-y-auto">
         {read.response?.ok === false && <p className="text-red text-[12.5px]">{read.response.error?.message}</p>}
         {read.failure !== undefined && <p className="text-red text-[12.5px]">{read.failure}</p>}

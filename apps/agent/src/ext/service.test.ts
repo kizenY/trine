@@ -1024,6 +1024,121 @@ describe('特性协商（files.open）', () => {
   });
 });
 
+describe('特性协商（speak）', () => {
+  const ids = (h: Harness): string[] => actions(h).map((a) => a.id);
+  const inputFeatures = (h: Harness, i = -1): unknown => (h.runs.at(i)!.input as { context: { features: unknown } }).context.features;
+
+  /** 总是给 speak 的扩展：旧 web 下只能靠 agent 输出边界过滤 */
+  const SPEAK_VIEW: ExtRawView = {
+    sections: [
+      {
+        id: 's',
+        items: [
+          {
+            id: 'm1',
+            title: '主管消息',
+            actions: [
+              { id: 'play', label: '朗读', effects: [{ type: 'speak', text: '你好' }] },
+              { id: 'stop', label: '停止朗读', effects: [{ type: 'speak.stop' }] },
+              { id: 'mixed', label: '朗读并插入', effects: [{ type: 'speak', text: 'x' }, { type: 'prompt.insert', text: 'y' }] },
+              { id: 'read', label: '已读', invoke: { params: { id: 'm1' } } },
+              // invoke 事先声明要用 speak：有效集里没有就整个动作不给、prepare 也不跑进程
+              { id: 'read-and-speak', label: '已读并朗读', invoke: { params: { id: 'm1' }, requires: ['speak'] } },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  test('新 web 在会话面板声明 speak：朗读作为本地效果下发，已读仍是 token', async () => {
+    const h = await harness({}, { trust: 'full' });
+    h.outputs.set('view', { view: SPEAK_VIEW });
+    await read(h, 'd1', { features: ['speak', 'files.open'] });
+    expect(inputFeatures(h)).toEqual(['files.open', 'speak']);
+    expect(ids(h)).toEqual(['play', 'stop', 'mixed', 'read', 'read-and-speak']);
+    expect(actions(h).find((a) => a.id === 'play')).toMatchObject({ local: [{ type: 'speak', text: '你好' }] });
+    expect(actions(h).find((a) => a.id === 'play')!.token).toBeUndefined();
+    expect(actions(h).find((a) => a.id === 'read')!.token).toBeString();
+    expect(actions(h).find((a) => a.id === 'read-and-speak')!.token).toBeString();
+  });
+
+  test('旧 web（不声明 speak）：含 speak 的动作整条过滤，已读照常可用', async () => {
+    const h = await harness();
+    h.outputs.set('view', { view: SPEAK_VIEW });
+    await read(h);
+    expect(ids(h)).toEqual(['read']);
+    expect(JSON.stringify(h.last('ext.read.response'))).not.toContain('speak');
+  });
+
+  test('工作区面板也能 speak（页面级效果，不需要会话）', async () => {
+    const h = await harness({ contributes: { workspacePanel: { title: '收件箱' } } });
+    h.outputs.set('view', { view: SPEAK_VIEW });
+    await read(h, 'd1', { point: 'workspacePanel', targetSessionId: undefined, cwd: '/work/repo', features: ['speak'] });
+    expect(inputFeatures(h)).toEqual(['speak']);
+    expect(ids(h)).toContain('play');
+  });
+
+  test('prepare 时没有声明 speak：invoke.requires 在启动扩展进程之前拒绝', async () => {
+    const h = await harness();
+    h.outputs.set('view', { view: SPEAK_VIEW });
+    await read(h, 'd1', { features: ['speak'] });
+    const token = tokenOf(h, 'read-and-speak');
+    const runs = h.runs.length;
+    // 点击来自不支持 speak 的页面 / 旧实例：有效集收窄为空
+    await h.service.prepare('d1', {
+      type: 'ext.action.prepare',
+      ts: 1,
+      seq: 1,
+      dir: 'c2a',
+      reqId: 'p-x',
+      invocationId: 'inv-x',
+      token,
+      newSession: { model: 'opus', permissionMode: 'default' },
+    } as never);
+    expect(h.last('ext.action.result')).toMatchObject({ ok: false, error: { code: 'unsupported' } });
+    expect(h.runs.length).toBe(runs);
+  });
+
+  test('invoke 返回 speak：原样交给发起设备（本地效果）', async () => {
+    const h = await harness();
+    h.outputs.set('view', { view: SPEAK_VIEW });
+    h.outputs.set('action', { ok: true, effects: [{ type: 'speak', text: '播报内容', rate: 1.2 }] });
+    await read(h, 'd1', { features: ['speak'] });
+    await h.service.prepare('d1', {
+      type: 'ext.action.prepare',
+      ts: 1,
+      seq: 1,
+      dir: 'c2a',
+      reqId: 'p-speak',
+      invocationId: 'inv-speak',
+      token: tokenOf(h, 'read'),
+      features: ['speak'],
+      newSession: { model: 'opus', permissionMode: 'default' },
+    } as never);
+    expect(h.last('ext.action.result')).toMatchObject({ ok: true, local: [{ type: 'speak', text: '播报内容', rate: 1.2 }] });
+  });
+
+  test('扩展返回非法语速 → 整份输出无效', async () => {
+    const h = await harness();
+    h.outputs.set('view', { view: SPEAK_VIEW });
+    h.outputs.set('action', { ok: true, effects: [{ type: 'speak', text: 'x', rate: 9 }] });
+    await read(h, 'd1', { features: ['speak'] });
+    await h.service.prepare('d1', {
+      type: 'ext.action.prepare',
+      ts: 1,
+      seq: 1,
+      dir: 'c2a',
+      reqId: 'p-bad',
+      invocationId: 'inv-bad',
+      token: tokenOf(h, 'read'),
+      features: ['speak'],
+      newSession: { model: 'opus', permissionMode: 'default' },
+    } as never);
+    expect(h.last('ext.action.result')).toMatchObject({ ok: false, error: { code: 'invalid_output' } });
+  });
+});
+
 describe('applyPlanEdits', () => {
   const base: ExtPlanStep = { type: 'session.create', cwd: '/w', prompt: 'p', model: 'gpt-5', permissionMode: 'default', links: [], engine: 'codex', engineMode: 'auto', effort: 'high' };
   test('不给修改：原样', () => {

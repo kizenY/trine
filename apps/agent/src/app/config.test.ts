@@ -187,4 +187,13 @@ describe('parseSubcommand', () => {
     expect(() => parseSubcommand(['session', 'new', '--cwd', '/r', '--prompt', 'x', '--permission-mode', 'nope'], {})).toThrow(/--permission-mode/);
     expect(() => parseSubcommand(['session', 'bogus'], {})).toThrow(ConfigError);
   });
+
+  test('session new：--effort 接受合法值并拒绝未知值', () => {
+    expect(
+      parseSubcommand(['session', 'new', '--cwd', '/r', '--prompt', 'x', '--effort', 'high'], {})?.command,
+    ).toEqual({ name: 'session.new', cwd: resolve('/r'), prompt: 'x', effort: 'high' });
+    expect(() =>
+      parseSubcommand(['session', 'new', '--cwd', '/r', '--prompt', 'x', '--effort', 'bogus'], {}),
+    ).toThrow(/--effort/);
+  });
 });

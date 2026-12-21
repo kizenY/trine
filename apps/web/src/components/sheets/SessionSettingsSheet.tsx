@@ -34,6 +34,7 @@ import {
 import { Chip } from '@/components/shell/StatusDot.tsx';
 import { Disclosure } from '@/components/chat/Messages.tsx';
 import { cn } from '@/lib/utils.ts';
+import { isImeConfirming } from '@/lib/ime.ts';
 import {
   clickEngineMode,
   clickMode,
@@ -188,12 +189,13 @@ export function SessionSettingsSheet({
             <div className="mt-2 flex gap-1.5">
               <Input
                 data-testid="model-custom"
+                aria-label="自定义模型名"
                 className="h-8 flex-1 font-mono text-[12px]"
                 placeholder="自定义模型名"
                 value={customModel}
                 onChange={(e) => setCustomModel(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && customModel.trim() !== '') {
+                  if (e.key === 'Enter' && !isImeConfirming(e) && customModel.trim() !== '') {
                     actions.setModel(customModel.trim());
                     setCustomModel('');
                   }
@@ -346,12 +348,13 @@ export function SessionSettingsSheet({
             <div className="mt-2 flex gap-1.5">
               <Input
                 data-testid="cwd-add"
+                aria-label="常用目录路径"
                 className="h-8 flex-1 font-mono text-[12px]"
                 placeholder="~/path/to/project"
                 value={newCwd}
                 onChange={(e) => setNewCwd(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && newCwd.trim() !== '') {
+                  if (e.key === 'Enter' && !isImeConfirming(e) && newCwd.trim() !== '') {
                     actions.addCwd(newCwd.trim());
                     setNewCwd('');
                   }

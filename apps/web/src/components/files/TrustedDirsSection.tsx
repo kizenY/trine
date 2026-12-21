@@ -96,6 +96,9 @@ export function TrustedDirsSection({
       >
         <Input
           data-testid="trusted-dir-input"
+          aria-label="信任目录路径"
+          aria-invalid={error !== null ? true : undefined}
+          aria-describedby={error !== null ? 'trusted-dir-error' : undefined}
           value={draft}
           placeholder="/path/to/dir 或 ~/dir"
           onChange={(e) => setDraft(e.target.value)}
@@ -109,7 +112,7 @@ export function TrustedDirsSection({
       </form>
       {!online && <p className="text-text-3 text-xs">机器离线，暂时不能修改。</p>}
       {error !== null && (
-        <p className="text-red text-xs" data-testid="trusted-dir-error">
+        <p id="trusted-dir-error" role="alert" className="text-red text-xs" data-testid="trusted-dir-error">
           {error}
         </p>
       )}

@@ -1,0 +1,13 @@
+{
+  "apiVersion": 1,
+  "id": "supervisor-inbox",
+  "name": "主管收件箱",
+  "version": "0.1.0",
+  "description": "只列主管推给 Carl 的消息，点一条用手机语音播报；历史保留、可标已读",
+  "entry": ["node", "bin/ext.js"],
+  "contributes": {
+    "sessionPanel": { "title": "主管收件箱", "icon": "inbox" },
+    "workspacePanel": { "title": "主管收件箱", "icon": "inbox" }
+  },
+  "capabilities": ["invoke"]
+}

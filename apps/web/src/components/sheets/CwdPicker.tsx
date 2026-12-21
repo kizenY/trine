@@ -25,6 +25,7 @@ import {
 } from '@/components/ui/dropdown-menu.tsx';
 import { Input } from '@/components/ui/input.tsx';
 import { cn } from '@/lib/utils.ts';
+import { isImeConfirming } from '@/lib/ime.ts';
 import { splitCwd } from './cwd-display.ts';
 
 export interface CwdPickerProps {
@@ -257,12 +258,14 @@ export function CwdPicker({
       <div className="mt-1 flex gap-1.5">
         <Input
           data-testid="cwd-input"
+          aria-label="工作目录路径"
           className="h-8 font-mono text-xs"
           placeholder="/path/to/project"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key !== 'Enter') return;
+            if (isImeConfirming(e)) return;
             e.preventDefault();
             if (trimmed === '') return;
             onChange(trimmed);

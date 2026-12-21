@@ -7,6 +7,7 @@
  *   /machines                  机器卡片列表
  *   /machines/:machineId       机器详情（改名 / 从本设备移除 / 重置游标）
  *   /pair                      配对
+ *   /assistant                 助手模式（只显示主管收件箱 + 文本回复，手机 PWA 快捷方式）
  *   /settings                  设置
  *
  * 视图文件的 2b 分工见 apps/web/README.md「阶段 2b 分工」。
@@ -47,6 +48,11 @@ export const router = createBrowserRouter([
       {
         path: 'pair',
         lazy: async () => ({ Component: (await import('../views/PairView.tsx')).PairView }),
+      },
+      {
+        path: 'assistant',
+        // 首屏快捷方式：单独切 chunk，冷启动不先背聊天页/列表页的代码
+        lazy: async () => ({ Component: (await import('../views/AssistantView.tsx')).AssistantView }),
       },
       { path: 'settings', Component: SettingsView },
     ],

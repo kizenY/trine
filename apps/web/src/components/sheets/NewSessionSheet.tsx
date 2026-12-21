@@ -30,6 +30,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '
 import { Chip, StatusDot } from '@/components/shell/StatusDot.tsx';
 import { useClient, useTrine } from '@/app/runtime.ts';
 import { cn } from '@/lib/utils.ts';
+import { isImeConfirming } from '@/lib/ime.ts';
 import { ExtNewSessionPicker, useNewSessionExtensions, type NewSessionStart } from '@/components/ext/ExtNewSessionPicker.tsx';
 import { CwdPicker } from './CwdPicker.tsx';
 import { ConfirmDialog } from '@/components/machines/ConfirmDialog.tsx';
@@ -439,7 +440,7 @@ export function NewSessionSheet({
                   </p>
                 )}
                 {check?.error !== undefined && (
-                  <p data-testid="ns-cwd-error" className="text-red mt-1.5 text-[11.5px]">
+                  <p data-testid="ns-cwd-error" role="alert" className="text-red mt-1.5 text-[11.5px]">
                     {check.error}
                   </p>
                 )}
@@ -458,6 +459,7 @@ export function NewSessionSheet({
                   {start !== null && (
                     <Textarea
                       data-testid="ns-prompt"
+                      aria-label="首条消息"
                       className="mt-1.5 max-h-48 min-h-20 text-[13px]"
                       placeholder="首条消息（留空则只建会话）"
                       value={prompt}
@@ -504,12 +506,14 @@ export function NewSessionSheet({
                 </div>
                 <div className="mt-1.5 flex gap-1.5">
                   <Input
+                    aria-label="自定义模型名"
                     className="h-8 font-mono text-xs"
                     placeholder="自定义模型名"
                     value={customModel}
                     onChange={(e) => setCustomModel(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key !== 'Enter') return;
+                      if (isImeConfirming(e)) return;
                       e.preventDefault();
                       if (customModel.trim() === '') return;
                       setModel(customModel.trim());
@@ -586,7 +590,7 @@ export function NewSessionSheet({
                   })}
                 </div>
                 {warning !== '' && (
-                  <p data-testid="ns-mode-warning" className="text-red mt-1.5 text-[11.5px]">
+                  <p data-testid="ns-mode-warning" role="alert" className="text-red mt-1.5 text-[11.5px]">
                     {warning}
                   </p>
                 )}

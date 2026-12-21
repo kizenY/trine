@@ -37,11 +37,16 @@ export interface ExtViewProps {
   /** 当前会话的关联 ref（本扩展）；有它才显示关联开关 */
   linkedRefs?: ReadonlySet<string>;
   onToggleLink?: (item: ExtWireItem, linked: boolean) => void;
+  /**
+   * 点条目标题的回调（助手模式：整行点按即播报）。给了就不再切换详情展开——
+   * 手机上一按就听，展开全文的点击让出给主操作。
+   */
+  onItemTap?: (item: ExtWireItem) => void;
   onAction: (action: ExtWireAction, item: ExtWireItem | undefined) => void;
   busyAction?: string | null;
 }
 
-export function ExtView({ view, machineId, sessions, linkedRefs, onToggleLink, onAction, busyAction }: ExtViewProps): React.JSX.Element {
+export function ExtView({ view, machineId, sessions, linkedRefs, onToggleLink, onItemTap, onAction, busyAction }: ExtViewProps): React.JSX.Element {
   const empty = view.sections.every((s) => s.items.length === 0);
   return (
     <div className="flex flex-col gap-4" data-testid="ext-view">
@@ -67,6 +72,7 @@ export function ExtView({ view, machineId, sessions, linkedRefs, onToggleLink, o
                   sessions={sessions}
                   linked={item.link !== undefined && linkedRefs?.has(item.link.ref) === true}
                   {...(onToggleLink === undefined || item.link === undefined ? {} : { onToggleLink })}
+                  {...(onItemTap === undefined ? {} : { onItemTap })}
                   onAction={onAction}
                   busyAction={busyAction ?? null}
                 />
@@ -115,6 +121,7 @@ function Item({
   sessions,
   linked,
   onToggleLink,
+  onItemTap,
   onAction,
   busyAction,
 }: {
@@ -123,6 +130,7 @@ function Item({
   sessions: Record<string, SessionMeta>;
   linked: boolean;
   onToggleLink?: (item: ExtWireItem, linked: boolean) => void;
+  onItemTap?: (item: ExtWireItem) => void;
   onAction: (action: ExtWireAction, item: ExtWireItem) => void;
   busyAction: string | null;
 }): React.JSX.Element {
@@ -139,9 +147,15 @@ function Item({
         <button
           type="button"
           className="min-w-0 flex-1 text-left"
-          onClick={() => expandable && setOpen((o) => !o)}
-          aria-expanded={expandable ? open : undefined}
-          disabled={!expandable}
+          onClick={() => {
+            if (onItemTap !== undefined) {
+              onItemTap(item);
+              return;
+            }
+            if (expandable) setOpen((o) => !o);
+          }}
+          aria-expanded={onItemTap === undefined && expandable ? open : undefined}
+          disabled={onItemTap === undefined && !expandable}
         >
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             {linked && <LinkIcon className="text-brand size-3.5 shrink-0" aria-label="已关联" />}

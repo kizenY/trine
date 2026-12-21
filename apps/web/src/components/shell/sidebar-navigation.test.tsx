@@ -43,3 +43,21 @@ test('sidebar create and cancel preserve the current session and other query par
   await act(async () => close.click());
   expect(host.querySelector('output')!.textContent).toBe('/s/demo-machine/demo-session?keep=1');
 });
+
+test('sidebar assistant entry navigates in-place to /assistant', async () => {
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () => root!.render(
+    <MemoryRouter initialEntries={['/s/demo-machine/demo-session']}>
+      <Location />
+      <Sidebar filter={null} onFilterChange={() => {}} />
+    </MemoryRouter>,
+  ));
+  const entry = host.querySelector('[data-testid="sidebar-assistant"]') as HTMLAnchorElement;
+  expect(entry).not.toBeNull();
+  expect(entry.getAttribute('href')).toBe('/assistant');
+  await act(async () => entry.click());
+  // react-router 接管：不整页跳转，只换路由
+  expect(host.querySelector('output')!.textContent).toBe('/assistant');
+});

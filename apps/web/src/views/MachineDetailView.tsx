@@ -184,6 +184,7 @@ export function MachineDetailView(): React.JSX.Element {
           <div className="flex gap-2">
             <Input
               data-testid="rename-input"
+              aria-label="机器名称"
               value={draft}
               onChange={(e) => setName(e.target.value)}
               className="font-mono"

@@ -120,17 +120,23 @@ const ExtPathSchema = z
 /**
  * 由点击的设备自己执行的效果。
  *
- * `files.open` 需要特性协商（见 EXT_FEATURES）：只有声明了 `files.open` 的 web、在会话面板里
- * 才会收到带它的动作；旧 web 不认识它，agent 在输出边界整条过滤掉。
+ * `files.open`、`speak` / `speak.stop` 需要特性协商（见 EXT_FEATURES）：只有声明了对应特性的 web、
+ * 在能执行的贡献点里才会收到带它们的动作；旧 web 不认识它们，agent 在输出边界整条过滤掉。
+ *
+ * `speak` 是本地语音播报（window.speechSynthesis），只在用户点击的手势里由页面执行；
+ * `rate` 是语速倍率（0.5–2），省略时由页面取自己的默认值。
  */
 export const ExtLocalEffectSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('prompt.insert'), text: text(EXT_LIMITS.prompt).min(1) }),
   z.object({ type: z.literal('copy'), text: text(EXT_LIMITS.prompt).min(1) }),
   z.object({ type: z.literal('refresh') }),
   z.object({ type: z.literal('files.open'), path: ExtPathSchema, dir: z.boolean().optional() }),
+  z.object({ type: z.literal('speak'), text: text(EXT_LIMITS.prompt).min(1), rate: z.number().min(0.5).max(2).optional() }),
+  z.object({ type: z.literal('speak.stop') }),
 ]);
 export type ExtLocalEffect = z.infer<typeof ExtLocalEffectSchema>;
 export type ExtFilesOpenEffect = Extract<ExtLocalEffect, { type: 'files.open' }>;
+export type ExtSpeakEffect = Extract<ExtLocalEffect, { type: 'speak' }>;
 
 /** 由 agent 执行的效果 */
 export const ExtRemoteEffectSchema = z.discriminatedUnion('type', [
@@ -150,7 +156,7 @@ export type ExtRemoteEffect = z.infer<typeof ExtRemoteEffectSchema>;
 export const ExtEffectSchema = z.union([ExtLocalEffectSchema, ExtRemoteEffectSchema]);
 export type ExtEffect = z.infer<typeof ExtEffectSchema>;
 
-export const LOCAL_EFFECT_TYPES: ReadonlySet<string> = new Set(['prompt.insert', 'copy', 'refresh', 'files.open']);
+export const LOCAL_EFFECT_TYPES: ReadonlySet<string> = new Set(['prompt.insert', 'copy', 'refresh', 'files.open', 'speak', 'speak.stop']);
 
 export function isLocalEffect(effect: ExtEffect): effect is ExtLocalEffect {
   return LOCAL_EFFECT_TYPES.has(effect.type);
@@ -166,7 +172,7 @@ export function isLocalEffect(effect: ExtEffect): effect is ExtLocalEffect {
 // ---------------------------------------------------------------------------
 
 /** 已定义的特性 */
-export const EXT_FEATURES = ['files.open'] as const;
+export const EXT_FEATURES = ['files.open', 'speak'] as const;
 export type ExtFeature = (typeof EXT_FEATURES)[number];
 
 /** 请求里的特性声明：宽松字符串（更新的 web 可能声明本 agent 不认识的，忽略即可） */
@@ -174,15 +180,21 @@ export const ExtFeatureListSchema = z.array(z.string().min(1).max(64)).max(16);
 
 /** 效果需要的特性；undefined = 不需要协商 */
 export function effectFeature(type: string): ExtFeature | undefined {
-  return type === 'files.open' ? 'files.open' : undefined;
+  if (type === 'files.open') return 'files.open';
+  if (type === 'speak' || type === 'speak.stop') return 'speak';
+  return undefined;
 }
 
 /**
- * 贡献点能执行的特性。files.open 只在会话面板：工作区面板没有会话（文件查看按会话鉴权），
+ * 贡献点能执行的特性。files.open 只在会话面板：工作区面板没有会话（文件查看按会话鉴权）。
+ * speak 是页面级效果、不绑会话，会话面板和工作区面板都能执行；
  * composerAction / newSession 是编辑语境，linkPicker / sessionBadge 没有动作。
  */
 export function pointFeatures(point: ExtPoint): readonly ExtFeature[] {
-  return point === 'sessionPanel' ? ['files.open'] : [];
+  const features: ExtFeature[] = [];
+  if (point === 'sessionPanel') features.push('files.open');
+  if (point === 'sessionPanel' || point === 'workspacePanel') features.push('speak');
+  return features;
 }
 
 /** 有效特性集 = 请求声明 ∩ 支持 ∩ 贡献点；去重、按 EXT_FEATURES 的顺序 */

@@ -424,6 +424,62 @@ export const MachineStatsSchema = z.object({
 export type MachineStats = z.infer<typeof MachineStatsSchema>;
 
 /**
+ * 用量统计（usage-stats，agent ≥ 0.34.0）：agent 扫描本机 CC 转录
+ * （~/.claude/projects 下的 jsonl）汇总的请求数 / token / 估算费用。
+ * 费用按 ~/.trine/pricing.json 逐请求套价（USD）；未配置价目的模型只计 token，
+ * costUsd 不含它们，unpricedRequests 计数以便 UI 提示。
+ */
+export const UsageTokenStatsSchema = z.object({
+  requests: z.number().int().nonnegative(),
+  input: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  cacheRead: z.number().nonnegative(),
+  cacheWrite: z.number().nonnegative(),
+  costUsd: z.number().nonnegative(),
+  unpricedRequests: z.number().int().nonnegative().optional(),
+});
+export type UsageTokenStats = z.infer<typeof UsageTokenStatsSchema>;
+
+export const UsageDaySchema = UsageTokenStatsSchema.extend({
+  /** 本地自然日 YYYY-MM-DD */
+  date: z.string().min(10).max(10),
+});
+export type UsageDay = z.infer<typeof UsageDaySchema>;
+
+export const UsageModelSchema = UsageTokenStatsSchema.extend({
+  model: z.string().min(1).max(128),
+});
+export type UsageModel = z.infer<typeof UsageModelSchema>;
+
+/** DeepSeek 账户余额：从扩展维护的 usage index 缓存读出，agent 不读 key、不发请求 */
+export const UsageBalanceSchema = z.object({
+  currency: z.string().min(1).max(8),
+  total: z.string().max(32),
+  granted: z.string().max(32).optional(),
+  toppedUp: z.string().max(32).optional(),
+  available: z.boolean(),
+  at: TimestampSchema,
+  stale: z.boolean().optional(),
+});
+export type UsageBalance = z.infer<typeof UsageBalanceSchema>;
+
+export const MachineUsageStatsSchema = z.object({
+  generatedAt: TimestampSchema,
+  today: UsageTokenStatsSchema,
+  last7: UsageTokenStatsSchema,
+  last30: UsageTokenStatsSchema,
+  /** 近 30 天（含今天），旧→新，每天一项（无调用的日子为零值） */
+  days: z.array(UsageDaySchema).max(31),
+  /** 近 30 天按模型拆分（同一模型去掉 [1m] 等窗口标记前先原样归组） */
+  byModel: z.array(UsageModelSchema).max(64),
+  /** 是否还有转录文件没扫完（下次请求接着扫） */
+  scanning: z.boolean(),
+  pendingFiles: z.number().int().nonnegative(),
+  balance: UsageBalanceSchema.optional(),
+});
+export type MachineUsageStats = z.infer<typeof MachineUsageStatsSchema>;
+
+/**
  * agent 自重启（agent-restart，agent ≥ 0.18.0）：运行版本与进行中的重启。
  *
  * 重启 = 预检 → 等全部会话空闲（排空）→ agent 自行退出、由 supervisor 拉起。会话的 claude

@@ -18,7 +18,7 @@ import { useEffect, useState } from 'react';
 import { CLAUDE_EFFORT_LEVELS, CLAUDE_ENGINE_ID, type EngineSummary } from '@trine/core';
 import { creatableEngines, effortOptions, ENGINE_DEFAULT_MODEL } from '@/lib/engine-model.ts';
 import { NavLink, useNavigate } from 'react-router';
-import { ArrowUpIcon, CopyIcon, PencilIcon, PlusIcon, XIcon } from 'lucide-react';
+import { ArrowUpIcon, ChevronRightIcon, CopyIcon, InboxIcon, PencilIcon, PlusIcon, XIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button.tsx';
 import { Input } from '@/components/ui/input.tsx';
@@ -48,8 +48,9 @@ import { CONTENT_WIDTH_LABEL, CONTENT_WIDTHS, type ContentWidth } from '@/lib/la
 import { formatBytes } from '@/lib/format.ts';
 import { ATTACHMENTS_MAX_COUNT } from '@trine/core/types';
 import { cn } from '@/lib/utils.ts';
+import { isImeConfirming } from '@/lib/ime.ts';
 import { ExtensionsSettings } from '@/components/ext/ExtensionsSettings.tsx';
-import { disablePush, enablePush, pushSupported, pushWanted } from '@/lib/push.ts';
+import { PushNotificationsSetting } from '@/components/settings/PushNotificationsSetting.tsx';
 import { EngineIcon, EngineName } from '@/components/shell/EngineIcon.tsx';
 
 const THEME_OPTIONS: { value: ThemeMode; label: string }[] = [
@@ -198,6 +199,7 @@ function PromptSnippets(): React.JSX.Element {
       <div className="flex gap-1.5">
         <Textarea
           data-testid="snippet-input"
+          aria-label="提示词片段"
           className="min-h-9 flex-1 text-xs"
           rows={1}
           placeholder="例如：先读代码再动手，改完跑 bun test"
@@ -238,6 +240,7 @@ function SnippetEditor({
     <div className="border-brand-border flex flex-col gap-1.5 rounded-[10px] border p-1.5" data-testid="snippet-editor">
       <Textarea
         data-testid="snippet-edit-input"
+        aria-label="编辑提示词片段"
         autoFocus
         className="min-h-20 text-xs"
         value={text}
@@ -301,6 +304,7 @@ function KnownModels(): React.JSX.Element {
       <div className="flex gap-1.5">
         <Input
           data-testid="model-input"
+          aria-label="添加常用模型名"
           className="h-8 font-mono text-xs"
           placeholder="opus[1m]"
           value={draft}
@@ -354,81 +358,6 @@ function SendKeySetting(): React.JSX.Element {
           </Chip>
         ))}
       </div>
-    </section>
-  );
-}
-
-/** Web Push（PWA 通知）：订阅开关。iOS 需 16.4+ 且从 Safari 添加到主屏幕 */
-function PushNotificationsSetting(): React.JSX.Element {
-  const client = useClient();
-  const [wanted, setWanted] = useState(pushWanted);
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (!client) return;
-    // 服务端回执失败（未启用等）弹出来;成功则收掉开关的等待态
-    return client.on('pushSubscribed', (ok, error) => {
-      setBusy(false);
-      if (!ok) toast.error(error || '服务端未接受订阅');
-    });
-  }, [client]);
-
-  // push.config 后到时（设置页先打开、连接才建好），刷新「服务端是否启用推送」的判定
-  const [, setPushVapid] = useState(0);
-  useEffect(() => {
-    if (!client) return;
-    return client.on('pushConfig', () => setPushVapid((n) => n + 1));
-  }, [client]);
-
-  const supported = pushSupported();
-  const serverReady = supported && (client?.pushVapidKey ?? null) !== null;
-
-  const on = async (enable: boolean): Promise<void> => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      if (enable) {
-        const res = await enablePush(client);
-        if (!res.ok) {
-          toast.error(res.error);
-          setWanted(false);
-          return;
-        }
-        setWanted(true);
-        // 回执（pushSubscribed）到达后收等待态;先兜底超时收掉
-        setTimeout(() => setBusy(false), 4_000);
-      } else {
-        await disablePush(client);
-        setWanted(false);
-        setBusy(false);
-        toast.success('已关闭通知');
-      }
-    } finally {
-      if (!enable) setBusy(false);
-    }
-  };
-
-  return (
-    <section className="flex flex-col gap-2" data-testid="push-setting">
-      <h2 className="font-medium">通知</h2>
-      <p className="text-text-3 text-xs">
-        任务跑完、等你确认或报错时推系统通知（文案含机器名、事件类型与会话标题），点通知直达会话。
-        仅在 trine 没在前台连着时推送。iOS 需 16.4+ 并从 Safari「添加到主屏幕」安装。
-      </p>
-      {!supported ? (
-        <p className="text-text-3 text-xs">此设备/浏览器不支持推送。</p>
-      ) : !serverReady ? (
-        <p className="text-text-3 text-xs">服务端未启用推送（连接后仍显示这条=服务端版本过旧）。</p>
-      ) : (
-        <div className="flex flex-wrap gap-1.5">
-          <Chip data-testid="push-on" selected={wanted} onClick={() => void on(true)}>
-            {busy && wanted !== true ? '订阅中…' : '开启'}
-          </Chip>
-          <Chip data-testid="push-off" selected={!wanted} onClick={() => void on(false)}>
-            关闭
-          </Chip>
-        </div>
-      )}
     </section>
   );
 }
@@ -613,7 +542,7 @@ function NumberSetting({
         onChange={(e) => setText(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => {
-          if (e.key === 'Enter') commit();
+          if (e.key === 'Enter' && !isImeConfirming(e)) commit();
         }}
       />
     </label>
@@ -786,12 +715,14 @@ function SessionDefaults(): React.JSX.Element {
       </div>
       <div className="flex gap-1.5">
         <Input
+          aria-label="自定义默认模型名"
           className="h-8 font-mono text-xs"
           placeholder="自定义模型名"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key !== 'Enter') return;
+            if (isImeConfirming(e)) return;
             e.preventDefault();
             applyDraft();
           }}
@@ -876,6 +807,24 @@ export function SettingsView(): React.JSX.Element {
     <>
       <AppHead back="/" title="设置" />
       <div className="@container/settings min-h-0 flex-1 overflow-y-auto px-4 pb-10 text-sm sm:px-6" data-testid="settings-scroll">
+        {/*
+          手机 PWA 没有地址栏，iOS 也不吃 manifest shortcuts：普通模式里必须有
+          一个站内入口。用 NavLink 走 SPA，同一 localStorage、同一配对身份。
+        */}
+        <NavLink
+          to="/assistant"
+          data-testid="settings-assistant-entry"
+          className="border-brand-border bg-brand-soft text-brand-ink hover:border-brand mx-auto mt-4 mb-5 flex w-full max-w-5xl items-center gap-3 rounded-2xl border p-4 transition-colors @min-[800px]/settings:mt-6"
+        >
+          <span className="bg-brand text-brand-fg flex size-10 shrink-0 items-center justify-center rounded-xl" aria-hidden>
+            <InboxIcon className="size-5" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[15px] font-semibold">助手模式</span>
+            <span className="text-text-2 mt-0.5 block text-xs leading-relaxed">只显示主管收件箱和回复框，适合手机使用</span>
+          </span>
+          <ChevronRightIcon className="text-text-3 size-4 shrink-0" aria-hidden />
+        </NavLink>
         <div className="mx-auto grid w-full max-w-5xl gap-5 @min-[800px]/settings:grid-cols-[136px_minmax(0,1fr)] @min-[800px]/settings:gap-7">
           <nav aria-label="设置分区" className="bg-background sticky top-0 z-10 -mx-4 flex gap-1 overflow-x-auto border-b border-border px-4 py-3 @min-[800px]/settings:mx-0 @min-[800px]/settings:mt-6 @min-[800px]/settings:flex-col @min-[800px]/settings:self-start @min-[800px]/settings:rounded-xl @min-[800px]/settings:border @min-[800px]/settings:p-2">
             {SETTINGS_SECTIONS.map(([id, label]) => (
@@ -887,7 +836,7 @@ export function SettingsView(): React.JSX.Element {
           <div className="flex min-w-0 flex-col gap-6 @min-[800px]/settings:pt-6">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h1 className="text-lg font-semibold tracking-tight">偏好设置</h1>
+                <h2 className="text-lg font-semibold tracking-tight">偏好设置</h2>
                 <p className="text-text-3 mt-1 text-xs leading-relaxed">按你的习惯开始每一次会话。</p>
               </div>
               <span className="text-text-3 bg-surface-2 shrink-0 rounded-full px-2.5 py-1 text-[11px]">更改自动保存</span>

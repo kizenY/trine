@@ -8,7 +8,7 @@
  */
 import { useMemo, useRef } from 'react';
 import { NavLink } from 'react-router';
-import { PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, RefreshCwIcon, SettingsIcon } from 'lucide-react';
+import { InboxIcon, PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, RefreshCwIcon, SettingsIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button.tsx';
 import { ScrollArea } from '@/components/ui/scroll-area.tsx';
 import { MachinesNavButton } from '@/components/machines/MachinesNavButton.tsx';
@@ -205,6 +205,18 @@ function SidebarRail({ onExpand }: { onExpand: () => void }): React.JSX.Element 
       <Button size="icon-sm" data-testid="sidebar-new" title="新建会话" aria-label="新建会话" onClick={() => setNewOpen(true)}>
         <PlusIcon />
       </Button>
+      <Button
+        size="icon-sm"
+        variant="ghost"
+        asChild
+        title="助手模式"
+        data-testid="sidebar-assistant"
+        className="text-brand bg-brand-soft hover:bg-brand-soft"
+      >
+        <NavLink to="/assistant" aria-label="助手模式">
+          <InboxIcon />
+        </NavLink>
+      </Button>
       <div className="flex-1" />
       <SidebarFooterActions vertical />
     </aside>
@@ -298,6 +310,19 @@ function ExpandedSidebar({
       <ScrollArea className="min-h-0 flex-1">
         <SessionListSlot />
       </ScrollArea>
+      <div className="px-3 pt-2">
+        <Button
+          asChild
+          variant="outline"
+          data-testid="sidebar-assistant"
+          className="border-brand-border bg-brand-soft text-brand-ink hover:bg-brand-soft hover:text-brand-ink w-full justify-start gap-2"
+        >
+          <NavLink to="/assistant">
+            <InboxIcon className="size-4" />
+            助手模式
+          </NavLink>
+        </Button>
+      </div>
       <div className="border-border border-t px-3 py-3">
         <SidebarFooterActions />
       </div>

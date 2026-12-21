@@ -1002,6 +1002,35 @@ describe('用量展示（usage-display）', () => {
     expect(AgentToClientEventSchema.safeParse(noReq).success).toBe(false);
   });
 
+  test('machine.usage.stats.request / response：方向、reqId、统计形状', () => {
+    const req = { type: 'machine.usage.stats.request', ...machineC2a, reqId: 'q1' };
+    expect(ClientToAgentEventSchema.parse(req)).toEqual(req as never);
+    expect(AgentToClientEventSchema.safeParse(req).success).toBe(false);
+    expect(() => assertEnvelopeBinding(E2eEventSchema.parse(req), { seq: 1 }, 'c2a')).not.toThrow();
+
+    const bucket = { requests: 2, input: 100, output: 50, cacheRead: 200, cacheWrite: 10, costUsd: 0.01, unpricedRequests: 1 };
+    const stats = {
+      generatedAt: 10,
+      today: bucket,
+      last7: bucket,
+      last30: bucket,
+      days: [{ date: '2026-12-19', ...bucket }],
+      byModel: [{ model: 'deepseek-flash', ...bucket }],
+      scanning: true,
+      pendingFiles: 2,
+      balance: { currency: 'CNY', total: '3.20', available: true, at: 9 },
+    };
+    const ok = { type: 'machine.usage.stats.response', ...machineA2c, reqId: 'q1', ok: true, stats };
+    expect(AgentToClientEventSchema.parse(ok)).toEqual(ok as never);
+    expect(ClientToAgentEventSchema.safeParse(ok).success).toBe(false);
+    const failed = { type: 'machine.usage.stats.response', ...machineA2c, reqId: 'q1', ok: false, error: { code: 'failed', message: 'x' } };
+    expect(AgentToClientEventSchema.parse(failed)).toEqual(failed as never);
+    expect(
+      AgentToClientEventSchema.safeParse({ ...ok, stats: { ...stats, today: { ...bucket, requests: -1 } } }).success,
+    ).toBe(false);
+    expect(AgentToClientEventSchema.safeParse({ ...ok, stats: { ...stats, days: [{ date: 'bad', ...bucket }] } }).success).toBe(false);
+  });
+
   test('machine.stats.request / machine.stats：watch 范围、各块可选', () => {
     const req = { type: 'machine.stats.request', ...machineC2a, reqId: 'q1', watch: { intervalMs: 5000, ttlMs: 120_000 } };
     expect(ClientToAgentEventSchema.parse(req)).toEqual(req as never);
