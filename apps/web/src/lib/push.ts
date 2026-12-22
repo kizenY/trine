@@ -250,8 +250,23 @@ export async function probePushState(): Promise<PushActualState> {
     return { supported, permission, subscribed: false };
   }
   try {
-    const reg = await navigator.serviceWorker.getRegistration();
-    if (!reg) return { supported, permission, subscribed: false };
+    // iOS PWA 冷启动后 getRegistration() 可能短暂返回空，导致已存在的订阅
+    // 被误判成「未订阅」、设置页开关看起来自动关闭。拿不到时先确保注册
+    // （register 不会重订，只读取已有 pushManager 订阅），再判真实状态。
+    let reg = await navigator.serviceWorker.getRegistration();
+    if (!reg) {
+      const registered = await ensureSW();
+      const ready = navigator.serviceWorker.ready;
+      reg =
+        ready === undefined
+          ? registered
+          : await Promise.race([
+              ready,
+              new Promise<ServiceWorkerRegistration>((resolve) => {
+                setTimeout(() => resolve(registered), 1500);
+              }),
+            ]);
+    }
     const sub = await reg.pushManager.getSubscription();
     return { supported, permission, subscribed: sub !== null };
   } catch {

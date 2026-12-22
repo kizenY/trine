@@ -111,6 +111,23 @@ describe('probePushState', () => {
     };
     expect(await probePushState()).toEqual({ supported: true, permission: 'granted', subscribed: true });
   });
+
+  test('iOS PWA 冷启动 getRegistration 暂时为空时，注册并读取已有订阅 → subscribed=true', async () => {
+    stubSupportedPlatform({ standalone: true });
+    const { sub } = fakeSub(new Uint8Array([9]));
+    const reg = {
+      pushManager: {
+        getSubscription: async () => sub,
+        subscribe: async () => sub,
+      },
+    };
+    (globals['navigator'] as { serviceWorker: unknown }).serviceWorker = {
+      getRegistration: async () => undefined,
+      register: async () => reg,
+      ready: Promise.resolve(reg),
+    };
+    expect(await probePushState()).toEqual({ supported: true, permission: 'granted', subscribed: true });
+  });
 });
 
 describe('enablePush', () => {
