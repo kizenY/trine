@@ -58,6 +58,10 @@ import { code } from '@streamdown/code';
 import { ImageIcon } from 'lucide-react';
 import { useResolvedTheme } from '@/app/theme.ts';
 import { mermaid } from './mermaid-plugin.ts';
+import { ImageLightboxContext, useImageLightbox, useLightbox } from './ImageLightbox.tsx';
+import { LinkCard } from './LinkCard.tsx';
+import { StructuredJsonCard } from './StructuredData.tsx';
+import { splitRichBlocks } from './rich-content.ts';
 import {
   decodeHref,
   detectFileUriPath,
@@ -117,7 +121,45 @@ const mermaidOptions = {
  * 会绕过图片拦截真的外连。MVP 不需要响应式图片，整个节点丢掉最彻底。
  * 同样提到模块级：内联箭头函数每次渲染都是新 type，会让整棵子树重挂。
  */
-const components = { source: (): null => null };
+
+/**
+ * 聊天里的图片：只渲染安全来源（与 safeUrlTransform 同一条判据，纵深防御），
+ * 不透传 srcset/style 等其余属性；点击打开灯箱放大。没有灯箱 Provider 时退回普通图片。
+ */
+function ChatImage({ src, alt, title, node: _node }: React.ComponentProps<'img'> & { node?: unknown }): React.JSX.Element | null {
+  const openLightbox = useImageLightbox();
+  if (typeof src !== 'string' || src.trim() === '' || !isAllowedImageUrl(src)) return null;
+  const altText = typeof alt === 'string' ? alt : '';
+  const img = (
+    <img
+      src={src}
+      alt={altText}
+      loading="lazy"
+      decoding="async"
+      draggable={false}
+      className="border-border max-h-[420px] max-w-full rounded-lg border object-contain"
+    />
+  );
+  if (openLightbox === null) return img;
+  return (
+    <button
+      type="button"
+      data-testid="chat-image-button"
+      aria-label={altText === '' ? '放大图片' : `放大图片：${altText}`}
+      title={typeof title === 'string' && title !== '' ? title : '点击放大'}
+      className="my-1 block max-w-full cursor-zoom-in rounded-lg text-left"
+      onClick={(e) => {
+        // 别让点击冒泡到消息条目的「点一下显示时间」
+        e.stopPropagation();
+        openLightbox({ src, alt: altText });
+      }}
+    >
+      {img}
+    </button>
+  );
+}
+
+const components = { source: (): null => null, img: ChatImage };
 
 /**
  * 本地路径可点（聊天页提供了 FileLinksContext 时）：
@@ -283,7 +325,7 @@ const DocH4 = (p: HeadingProps): React.JSX.Element => <DocHeading level={4} {...
 const DocH5 = (p: HeadingProps): React.JSX.Element => <DocHeading level={5} {...p} />;
 const DocH6 = (p: HeadingProps): React.JSX.Element => <DocHeading level={6} {...p} />;
 
-const fileComponents = { source: (): null => null, inlineCode: FileAwareInlineCode, a: FileAwareLink };
+const fileComponents = { source: (): null => null, inlineCode: FileAwareInlineCode, a: FileAwareLink, img: ChatImage };
 const fileDocComponents = { ...fileComponents, img: FileDocImage, h1: DocH1, h2: DocH2, h3: DocH3, h4: DocH4, h5: DocH5, h6: DocH6 };
 
 interface HastNode {
@@ -442,6 +484,26 @@ export function safeUrlTransform(url: string, key: string): string | null {
   return url;
 }
 
+const MARKDOWN_CLASS = [
+  'max-w-full text-[14px] leading-[1.55] break-words',
+  '[&_p]:my-0 [&_p+p]:mt-2',
+  // 代码块：streamdown 外框（语言 + 复制）里套一个带边框的 body，pre 本身不再加框（否则三层框）
+  '[&_[data-streamdown=code-block]]:bg-surface-2 [&_[data-streamdown=code-block]]:my-2 [&_[data-streamdown=code-block]]:rounded-lg',
+  '[&_[data-streamdown=code-block-actions]]:border-transparent [&_[data-streamdown=code-block-actions]]:bg-transparent',
+  '[&_[data-streamdown=code-block-body]]:bg-code-bg [&_[data-streamdown=code-block-body]]:p-3 [&_pre]:bg-transparent',
+  '[&_code]:font-mono [&_code]:text-[12.5px]',
+  '[&_:not(pre)>code]:bg-code-bg [&_:not(pre)>code]:rounded [&_:not(pre)>code]:px-1 [&_:not(pre)>code]:py-0.5',
+  '[&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5',
+  '[&_li]:my-0.5',
+  '[&_h1]:mt-3 [&_h1]:mb-1.5 [&_h1]:text-[16px] [&_h1]:font-semibold',
+  '[&_h2]:mt-3 [&_h2]:mb-1.5 [&_h2]:text-[15px] [&_h2]:font-semibold',
+  '[&_h3]:mt-2.5 [&_h3]:mb-1 [&_h3]:text-[14px] [&_h3]:font-semibold',
+  '[&_a]:text-brand-ink [&_a]:underline',
+  '[&_blockquote]:border-border-strong [&_blockquote]:text-text-2 [&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:pl-3',
+  '[&_table]:text-[12.5px] [&_th]:border-border [&_td]:border-border [&_th]:border [&_td]:border [&_th]:px-2 [&_td]:px-2 [&_th]:py-1 [&_td]:py-1',
+  '[&_hr]:border-border [&_hr]:my-3',
+].join(' ');
+
 export const Markdown = memo(function Markdown({
   text,
   streaming,
@@ -450,6 +512,7 @@ export const Markdown = memo(function Markdown({
   fileBase,
   fullHeightCode = false,
   diagrams: diagramsProp = true,
+  richContent = false,
 }: {
   text: string;
   /** 还在流式接收：开 streaming 模式（增量解析 + 未闭合语法修补） */
@@ -463,6 +526,8 @@ export const Markdown = memo(function Markdown({
   fullHeightCode?: boolean;
   /** ```mermaid 渲染成图（流式中与 restricted 时总是不渲染）；看源码的场景传 false */
   diagrams?: boolean;
+  /** 聊天消息启用富内容块（JSON/EIP-712 卡片、链接卡片）；流式中不切块，结束后再切 */
+  richContent?: boolean;
 }): React.JSX.Element {
   const links = useFileLinks();
   const mode = restricted || links === null ? 'plain' : fileBase === undefined ? 'chat' : 'doc';
@@ -471,7 +536,14 @@ export const Markdown = memo(function Markdown({
   const chosen = restricted ? restrictedComponents : mode === 'chat' ? fileComponents : mode === 'doc' ? fileDocComponents : components;
   const theme = useResolvedTheme();
   const diagrams = diagramsProp && !restricted && !streaming;
-  const body = (
+  const { open: openLightbox, lightbox } = useLightbox();
+  const rich = useMemo(
+    () => (richContent && !streaming && !restricted && fileBase === undefined ? splitRichBlocks(text) : undefined),
+    [richContent, streaming, restricted, fileBase, text],
+  );
+  const richBlocks = rich !== undefined && !(rich.length === 1 && rich[0]!.type === 'markdown') ? rich : undefined;
+
+  const renderStreamdown = (mdText: string, extraClassName: string | undefined): React.JSX.Element => (
     <Streamdown
       mode={streaming ? 'streaming' : 'static'}
       parseIncompleteMarkdown={streaming}
@@ -494,37 +566,43 @@ export const Markdown = memo(function Markdown({
       lineNumbers={false}
       // 动画交给流式本身：逐词淡入在长回复里会拖慢观感
       animated={false}
-      className={cn(
-        'max-w-full text-[14px] leading-[1.55] break-words',
-        '[&_p]:my-0 [&_p+p]:mt-2',
-        // 代码块：streamdown 外框（语言 + 复制）里套一个带边框的 body，pre 本身不再加框（否则三层框）
-        '[&_[data-streamdown=code-block]]:bg-surface-2 [&_[data-streamdown=code-block]]:my-2 [&_[data-streamdown=code-block]]:rounded-lg',
-        '[&_[data-streamdown=code-block-actions]]:border-transparent [&_[data-streamdown=code-block-actions]]:bg-transparent',
-        '[&_[data-streamdown=code-block-body]]:bg-code-bg [&_[data-streamdown=code-block-body]]:p-3 [&_pre]:bg-transparent',
-        '[&_code]:font-mono [&_code]:text-[12.5px]',
-        '[&_:not(pre)>code]:bg-code-bg [&_:not(pre)>code]:rounded [&_:not(pre)>code]:px-1 [&_:not(pre)>code]:py-0.5',
-        '[&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5',
-        '[&_li]:my-0.5',
-        '[&_h1]:mt-3 [&_h1]:mb-1.5 [&_h1]:text-[16px] [&_h1]:font-semibold',
-        '[&_h2]:mt-3 [&_h2]:mb-1.5 [&_h2]:text-[15px] [&_h2]:font-semibold',
-        '[&_h3]:mt-2.5 [&_h3]:mb-1 [&_h3]:text-[14px] [&_h3]:font-semibold',
-        '[&_a]:text-brand-ink [&_a]:underline',
-        '[&_blockquote]:border-border-strong [&_blockquote]:text-text-2 [&_blockquote]:my-2 [&_blockquote]:border-l-2 [&_blockquote]:pl-3',
-        '[&_table]:text-[12.5px] [&_th]:border-border [&_td]:border-border [&_th]:border [&_td]:border [&_th]:px-2 [&_td]:px-2 [&_th]:py-1 [&_td]:py-1',
-        '[&_hr]:border-border [&_hr]:my-3',
-        className,
-      )}
+      className={cn(MARKDOWN_CLASS, extraClassName)}
     >
-      {frontMatter?.body ?? text}
+      {mdText}
     </Streamdown>
   );
-  if (fileBase === undefined) return body;
-  return (
-    <FileBaseContext.Provider value={fileBase}>
-      {frontMatter !== undefined && <FrontMatterBlock frontMatter={frontMatter} />}
-      {body}
-    </FileBaseContext.Provider>
+
+  const body = richBlocks !== undefined ? (
+    <div data-testid="rich-content" className={cn('max-w-full space-y-2', className)}>
+      {richBlocks.map((block, i) => {
+        if (block.type === 'link-card') return <LinkCard key={i} url={block.url} />;
+        if (block.type === 'json') return <StructuredJsonCard key={i} value={block.value} source={block.source} />;
+        return (
+          <div key={i} data-testid="rich-markdown">
+            {renderStreamdown(block.text, undefined)}
+          </div>
+        );
+      })}
+    </div>
+  ) : (
+    renderStreamdown(frontMatter?.body ?? text, className)
   );
+
+  const content =
+    fileBase === undefined ? (
+      <>
+        {body}
+        {lightbox}
+      </>
+    ) : (
+      <FileBaseContext.Provider value={fileBase}>
+        {frontMatter !== undefined && <FrontMatterBlock frontMatter={frontMatter} />}
+        {body}
+        {lightbox}
+      </FileBaseContext.Provider>
+    );
+
+  return <ImageLightboxContext.Provider value={openLightbox}>{content}</ImageLightboxContext.Provider>;
 });
 
 /**

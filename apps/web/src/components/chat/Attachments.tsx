@@ -7,10 +7,24 @@
  * 文件加载后触发下载。
  */
 import { useState } from 'react';
-import { FileIcon, ImageIcon, LoaderCircleIcon } from 'lucide-react';
+import {
+  FileArchiveIcon,
+  FileAudioIcon,
+  FileCodeIcon,
+  FileIcon,
+  FileImageIcon,
+  FileJsonIcon,
+  FileSpreadsheetIcon,
+  FileTextIcon,
+  FileVideoIcon,
+  ImageIcon,
+  LoaderCircleIcon,
+} from 'lucide-react';
 import type { HistoryAttachment } from '@trine/core';
 import { formatBytes } from '@/lib/format.ts';
 import { cn } from '@/lib/utils.ts';
+import { useLightbox } from './ImageLightbox.tsx';
+import { describeAttachmentFile, type AttachmentFileKind } from './rich-content.ts';
 
 export interface AttachmentActions {
   /** 取第 index 个附件的明文 URL（必要时下载 / 请 agent 重新上传） */
@@ -69,18 +83,24 @@ function ImageAttachment({
 }): React.JSX.Element {
   const [url, setUrl] = useState(() => actions?.cached(att.blobId));
   const { state, load } = useLoader(actions, index);
+  const { open: openLightbox, lightbox } = useLightbox();
   if (url !== undefined) {
     return (
-      <a
-        href={url}
-        target="_blank"
-        rel="noreferrer"
-        data-testid="attachment-image"
-        title={`${att.name}（${formatBytes(att.size)}）`}
-        className="border-border block overflow-hidden rounded-lg border"
-      >
-        <img src={url} alt={att.name} className="max-h-48 max-w-[240px] object-contain" />
-      </a>
+      <>
+        <button
+          type="button"
+          data-testid="attachment-image"
+          title={`${att.name}（${formatBytes(att.size)}）点击放大`}
+          className="border-border block cursor-zoom-in overflow-hidden rounded-lg border"
+          onClick={(e) => {
+            e.stopPropagation();
+            openLightbox({ src: url, alt: att.name });
+          }}
+        >
+          <img src={url} alt={att.name} className="max-h-48 max-w-[240px] object-contain" />
+        </button>
+        {lightbox}
+      </>
     );
   }
   return (
@@ -100,6 +120,31 @@ function ImageAttachment({
   );
 }
 
+function iconForFileKind(kind: AttachmentFileKind): React.ReactNode {
+  switch (kind) {
+    case 'image':
+      return <FileImageIcon className="size-4" />;
+    case 'pdf':
+    case 'doc':
+    case 'text':
+      return <FileTextIcon className="size-4" />;
+    case 'sheet':
+      return <FileSpreadsheetIcon className="size-4" />;
+    case 'code':
+      return <FileCodeIcon className="size-4" />;
+    case 'json':
+      return <FileJsonIcon className="size-4" />;
+    case 'archive':
+      return <FileArchiveIcon className="size-4" />;
+    case 'audio':
+      return <FileAudioIcon className="size-4" />;
+    case 'video':
+      return <FileVideoIcon className="size-4" />;
+    default:
+      return <FileIcon className="size-4" />;
+  }
+}
+
 function FileAttachment({
   att,
   index,
@@ -110,13 +155,14 @@ function FileAttachment({
   actions: AttachmentActions | undefined;
 }): React.JSX.Element {
   const { state, load } = useLoader(actions, index);
+  const file = describeAttachmentFile(att);
   return (
     <AttachmentCard
       testId="attachment-file"
-      icon={<FileIcon className="size-4" />}
+      icon={iconForFileKind(file.kind)}
       att={att}
       state={state}
-      hint="点击下载"
+      hint={`点击下载 · ${file.label}`}
       disabled={actions === undefined}
       onClick={() => {
         const cached = actions?.cached(att.blobId);

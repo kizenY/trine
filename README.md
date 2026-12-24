@@ -17,6 +17,12 @@ the agent runs on your own computer.
   background subagent shows "后台运行中" with its own timer until it finishes, and after a reload the
   card shows the final result, or "状态未知" / "已结束 · 结果未知" when the history can't tell.
   Expanding a card shows the prompt. Requires agent 0.26.0 or later.
+- Renders assistant replies with rich cards without changing the message protocol: Markdown with
+  highlighted code blocks (language label and copy button), tables and Mermaid diagrams; standalone
+  JSON blocks open as collapsible structured cards (EIP-712 payloads show domain / types / message
+  sections); standalone URLs become link cards with open and copy actions (no remote metadata
+  fetch); images open in a lightbox; long replies collapse with "展开全文"; file attachments show
+  type icons. External images are still never loaded.
 - Shows message times like a chat app: day separators, a time marker after gaps of 10+ minutes,
   the time under each of your messages, and start times for replies and tools on hover or expand.
 - Rewinds a session to before one of your messages, restoring code, the conversation or both.

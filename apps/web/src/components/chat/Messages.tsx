@@ -13,6 +13,7 @@ import { cn } from '@/lib/utils.ts';
 import { MessageAttachments } from './Attachments.tsx';
 import { CommandOutputCard } from './CommandOutputCard.tsx';
 import { Markdown } from './Markdown.tsx';
+import { isLongAssistantMessage } from './rich-content.ts';
 import { userEntryBadge, type UserEntryAction } from './entry-status.ts';
 
 const TONE_CLASS = {
@@ -136,6 +137,9 @@ export function UserMessage({
 export function AssistantMessage({ entry }: { entry: AssistantEntry }): React.JSX.Element {
   const streaming = !entry.done;
   const [revealed, setRevealed] = useState(false);
+  // 长消息默认折叠；如果这条消息是挂在组件上时才流式输出完的，保持展开（避免刚读完突然收起）
+  const [autoExpanded] = useState(streaming);
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   if (entry.thinking && entry.text === '') {
     return (
       <li data-testid="entry-thinking" className="text-text-3 text-[13px] italic">
@@ -143,6 +147,9 @@ export function AssistantMessage({ entry }: { entry: AssistantEntry }): React.JS
       </li>
     );
   }
+  const collapsible = !streaming && entry.command === undefined && isLongAssistantMessage(entry.text);
+  const expanded = userExpanded ?? (autoExpanded || streaming);
+  const collapsed = collapsible && !expanded;
   return (
     <li
       data-testid="entry-assistant"
@@ -156,7 +163,27 @@ export function AssistantMessage({ entry }: { entry: AssistantEntry }): React.JS
       }}
     >
       {entry.command === undefined ? (
-        <Markdown text={entry.text} streaming={streaming} />
+        <>
+          {collapsed ? (
+            <div data-testid="assistant-collapsed" className="relative max-h-[360px] overflow-hidden">
+              <Markdown text={entry.text} streaming={streaming} richContent />
+              <div aria-hidden className="from-background pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t to-transparent" />
+            </div>
+          ) : (
+            <Markdown text={entry.text} streaming={streaming} richContent />
+          )}
+          {collapsible && (
+            <button
+              type="button"
+              data-testid={expanded ? 'assistant-collapse' : 'assistant-expand'}
+              aria-expanded={expanded}
+              className="text-brand-ink mt-1 min-h-8 px-0.5 text-[12px] font-medium hover:underline"
+              onClick={() => setUserExpanded(!expanded)}
+            >
+              {expanded ? '收起' : `展开全文（共 ${entry.text.length.toLocaleString()} 字）`}
+            </button>
+          )}
+        </>
       ) : (
         <CommandOutputCard command={entry.command} text={entry.text} />
       )}
