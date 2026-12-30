@@ -22,7 +22,9 @@ the agent runs on your own computer.
   JSON blocks open as collapsible structured cards (EIP-712 payloads show domain / types / message
   sections); standalone URLs become link cards with open and copy actions (no remote metadata
   fetch); images open in a lightbox; long replies collapse with "展开全文"; file attachments show
-  type icons. External images are still never loaded.
+  type icons. External images are still never loaded. The phone assistant page (`/assistant`) uses
+  the same Markdown and rich cards for supervisor messages, plays TTS only from the speaker button,
+  and loads the inbox in pages (latest 20 by default).
 - Shows message times like a chat app: day separators, a time marker after gaps of 10+ minutes,
   the time under each of your messages, and start times for replies and tools on hover or expand.
 - Rewinds a session to before one of your messages, restoring code, the conversation or both.

@@ -72,6 +72,22 @@ describe('扩展进程', () => {
     expect(JSON.stringify(call(file, { op: 'view', args: {} }))).not.toContain('speak');
   });
 
+  test('view 分页：args.query 里的 limit=N 只返回最近 N 条；标题仍显示总数', () => {
+    const file = tmpInbox();
+    const many = Array.from({ length: 6 }, (_, i) => ({ id: `m${i}`, at: i + 1, text: `消息 ${i}`, read: false }));
+    writeFileSync(file, JSON.stringify(many));
+    const res = call(file, { op: 'view', context: { features: ['speak'] }, args: { query: 'limit=2' } });
+    const view = res['view'] as { sections: { title?: string; items: { id: string }[] }[] };
+    expect(view.sections[0]!.items.map((i) => i.id)).toEqual(['m5', 'm4']);
+    expect(view.sections[0]!.title).toBe('未读 6 · 共 6');
+    // 不带 limit 保持旧行为
+    const all = call(file, { op: 'view', context: {}, args: {} });
+    expect((all['view'] as { sections: { items: unknown[] }[] }).sections[0]!.items).toHaveLength(6);
+    // 非法 query 忽略
+    const bad = call(file, { op: 'view', context: {}, args: { query: 'limit=abc' } });
+    expect((bad['view'] as { sections: { items: unknown[] }[] }).sections[0]!.items).toHaveLength(6);
+  });
+
   test('action read：按 id 标记已读并写 playedAt', () => {
     const file = tmpInbox();
     writeFileSync(file, JSON.stringify(messages));

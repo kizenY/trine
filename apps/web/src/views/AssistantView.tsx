@@ -1,14 +1,16 @@
 /**
  * 手机助手模式（/assistant）。
  *
- * 聊天气泡视图：主管消息在左（点气泡朗读），Carl 发出的话在右；最新在底部，
+ * 聊天气泡视图：主管消息在左（点朗读按钮朗读，点气泡本身不朗读），Carl 发出的话在右；最新在底部，
  * 新消息默认跟到底，用户上滑看历史时不抢滚动，出现「回到最新」。输入框固定在
  * 底部，草稿按机器 + 会话落 localStorage，刷新 / 切到桌面再回来不会丢。
  *
  * 数据来源：
  * - 主管消息：现有 supervisor-inbox 的 workspacePanel 视图（useExtRead）。每条取
  *   `detail`，没有就拼 `title + subtitle`；时间优先从 `m-<base36 时间>-` 的 id 解析。
- *   扩展只读 `~/.claude-float/inbox.json`，天然只有主管 → Carl 一个方向。
+ *   扩展只读 `~/.claude-float/inbox.json`，天然只有主管 → Carl 一个方向。视图带
+ *   `limit` 分页读取（默认最近 20 条，点「加载更早消息」再按页扩大），不再每次轮询
+ *   都把整份收件箱（最多 200 条全文）拉一遍。
  * - Carl 消息：读取主管会话的 client 时间线（`kind: 'user'`，含本机乐观条目、
  *   其他设备回显、CLI 注入的语音转写和历史页），实时订阅 `timeline`，并像聊天页
  *   一样打开会话、自动拉一页本机历史。发送仍走 `client.sendInput`；发送状态取
@@ -17,9 +19,9 @@
  *   （旧记录 / 同步前）仍能显示，与服务端条目按 id 去重。
  *
  * 交互补充：头部固定「阿书 · 主管」+ 机器/会话短 id，连接状态可点开卡片（最近同步 /
- * 刷新 / 已读游标）；主管消息用轻量 Markdown 渲染（安全链接、长文折叠、复制、引用）；
- * Carl 消息支持排队中撤回与附件；日期分隔、已读游标、未读标记与离线提示条；
- * 音色选择器收进输入区设置弹层，不常驻占位。
+ * 刷新 / 已读游标）；主管消息用完整 Markdown 渲染（表格、代码、JSON / 链接卡片、
+ * 图片灯箱、长文折叠、安全链接），点朗读按钮才播报；Carl 消息支持排队中撤回与附件；
+ * 日期分隔、已读游标、未读标记与离线提示条；音色选择器收进输入区设置弹层，不常驻占位。
  */
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { NavLink, useSearchParams } from 'react-router';
@@ -44,6 +46,7 @@ import { LiteMarkdown } from '@/components/assistant/LiteMarkdown.tsx';
 import { AttachmentStrip } from '@/components/composer/AttachmentStrip.tsx';
 import { useAttachmentDrafts } from '@/components/composer/use-attachment-drafts.ts';
 import { MessageAttachments, type AttachmentActions } from '@/components/chat/Attachments.tsx';
+import { Markdown } from '@/components/chat/Markdown.tsx';
 import { useExtCatalog, useExtRead } from '@/components/ext/use-ext.ts';
 import { AppHead } from '@/components/shell/AppHead.tsx';
 import { UsageStatsSheet } from '@/components/usage/UsageStatsSheet.tsx';
@@ -82,6 +85,9 @@ const EXT_ID = 'supervisor-inbox';
 
 /** 本地已发送消息上限（与收件箱历史口径一致） */
 export const SENT_LIMIT = 200;
+
+/** 主管收件箱每次读取只拉最近这么多条，点「加载更早消息」再按同样步长扩大窗口 */
+export const SUPERVISOR_PAGE_SIZE = 20;
 
 /** 页面可见且在线时强制刷新主管收件箱的间隔 */
 export const POLL_INTERVAL_MS = 3000;
@@ -286,6 +292,18 @@ export function supervisorMessages(view: ExtWireView | undefined): AssistantMess
     time: item.meta ?? '',
     side: 'supervisor',
   }));
+}
+
+/**
+ * 收件箱总条数：扩展把总数写在 messages section 的标题里（`未读 X · 共 Y` / `共 Y`）。
+ * 分页读取时视图只带最近若干条，用它判断还有没有更早的消息可以加载。
+ */
+export function supervisorTotal(view: ExtWireView | undefined): number | undefined {
+  const section = view?.sections.find((item) => item.id === 'messages') ?? view?.sections[0];
+  const match = /共\s*(\d+)/.exec(section?.title ?? '');
+  if (match === null) return undefined;
+  const total = Number.parseInt(match[1]!, 10);
+  return Number.isFinite(total) ? total : undefined;
 }
 
 export function formatMessageTime(at: number | undefined, fallback = ''): string {
@@ -740,14 +758,22 @@ export function AssistantView(): React.JSX.Element {
     machineOnline: machine?.online ?? undefined,
   });
 
+  // 收件箱按页读取：默认只拉最近 SUPERVISOR_PAGE_SIZE 条，不再每次轮询都把整份历史
+  // （最多 200 条、每条带全文）搬一遍；点「加载更早消息」再按步长扩大窗口。
+  const [supervisorLimit, setSupervisorLimit] = useState(SUPERVISOR_PAGE_SIZE);
+  useEffect(() => {
+    setSupervisorLimit(SUPERVISOR_PAGE_SIZE);
+  }, [machineId, replySessionId]);
+
   const read = useExtRead(
     machineId !== null && ext !== undefined && target !== undefined
       ? { machineId, ext: ext.id, op: 'view', point: 'workspacePanel', cwd: target.cwd }
       : null,
-    { watch: true },
+    { watch: true, query: `limit=${supervisorLimit}` },
   );
   const view = read.response?.ok === true ? read.response.view : undefined;
   const supervisor = useMemo(() => supervisorMessages(view), [view]);
+  const totalSupervisor = useMemo(() => supervisorTotal(view), [view]);
   const viewHint = useMemo(() => supervisorTargetFromView(view, sessions), [view, sessions]);
 
   useEffect(() => {
@@ -857,6 +883,7 @@ export function AssistantView(): React.JSX.Element {
   const composingRef = useRef(false);
   const stickToBottomRef = useRef(true);
   const previousCountRef = useRef(0);
+  const restoreScrollRef = useRef<{ height: number; top: number } | null>(null);
   const readCursorRef = useRef<ReadCursor | null>(null);
   const attach = useAttachmentDrafts(replyKey ?? 'assistant:none');
 
@@ -969,9 +996,18 @@ export function AssistantView(): React.JSX.Element {
     markSupervisorRead();
   };
 
+  const hasOlderSupervisor = totalSupervisor !== undefined && supervisor.length < totalSupervisor;
+
+  const loadOlderSupervisor = (): void => {
+    const el = scrollRef.current;
+    if (el !== null) restoreScrollRef.current = { height: el.scrollHeight, top: el.scrollTop };
+    setSupervisorLimit((limit) => Math.min(totalSupervisor ?? limit + SUPERVISOR_PAGE_SIZE, limit + SUPERVISOR_PAGE_SIZE));
+  };
+
   // 换会话：重新贴底
   useEffect(() => {
     previousCountRef.current = 0;
+    restoreScrollRef.current = null;
     stickToBottomRef.current = true;
     setShowLatest(false);
     setNewCount(0);
@@ -982,6 +1018,14 @@ export function AssistantView(): React.JSX.Element {
     const total = messages.length;
     const previous = previousCountRef.current;
     previousCountRef.current = total;
+    // 加载更早消息：保持当前阅读位置，不当成新消息滚到底 / 计数
+    if (restoreScrollRef.current !== null) {
+      const { height, top } = restoreScrollRef.current;
+      restoreScrollRef.current = null;
+      const el = scrollRef.current;
+      if (el !== null) el.scrollTop = el.scrollHeight - height + top;
+      return;
+    }
     if (total === previous) return;
     if (stickToBottomRef.current) scrollToLatest(false);
     else if (total > previous) setNewCount((count) => count + (total - previous));
@@ -1035,6 +1079,9 @@ export function AssistantView(): React.JSX.Element {
     return (
       <div className="flex min-h-0 flex-1 flex-col" data-testid="assistant-view">
         <AppHead
+          back="/"
+          backOnDesktop
+          backLabel="返回主界面"
           title={SUPERVISOR_TITLE}
           meta={<span data-testid="assistant-head-meta">未配对 · 无会话</span>}
           right={
@@ -1370,6 +1417,9 @@ export function AssistantView(): React.JSX.Element {
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="assistant-view">
       <AppHead
+        back="/"
+        backOnDesktop
+        backLabel="返回主界面"
         title={SUPERVISOR_TITLE}
         meta={
           <span data-testid="assistant-head-meta">
@@ -1546,6 +1596,19 @@ export function AssistantView(): React.JSX.Element {
             </div>
           )}
 
+          {hasOlderSupervisor && (
+            <div className="mb-3 flex justify-center">
+              <button
+                type="button"
+                onClick={loadOlderSupervisor}
+                className="border-border bg-surface text-text-2 hover:text-text min-h-11 rounded-full border px-3.5 text-[12px]"
+                data-testid="assistant-load-older"
+              >
+                加载更早消息（还有 {totalSupervisor! - supervisor.length} 条）
+              </button>
+            </div>
+          )}
+
           {messages.map((message, index) => {
             const previous = messages[index - 1];
             const showDate =
@@ -1578,14 +1641,13 @@ export function AssistantView(): React.JSX.Element {
                   <div className="mb-3 flex justify-start" data-testid="bubble-supervisor" data-message-id={message.id}>
                     <div className="min-w-0 max-w-[85%]">
                       <div
-                        onClick={() => togglePlay(message)}
-                        className="bg-surface border-border text-text block w-full cursor-pointer rounded-2xl rounded-bl-md border px-3.5 py-2.5 text-left text-[14px] leading-relaxed break-words [overflow-wrap:anywhere]"
+                        className="bg-surface border-border text-text block w-full rounded-2xl rounded-bl-md border px-3.5 py-2.5 text-left text-[14px] leading-relaxed break-words [overflow-wrap:anywhere]"
                         data-testid="bubble-text"
                       >
                         {message.text.trim() !== '' && (
                           <div className="relative">
                             <div className={cn(!expanded && long && 'max-h-44 overflow-hidden')}>
-                              <LiteMarkdown text={message.text} />
+                              <Markdown text={message.text} streaming={false} richContent />
                             </div>
                             {long && !expanded && (
                               <div
@@ -1596,7 +1658,7 @@ export function AssistantView(): React.JSX.Element {
                           </div>
                         )}
                         {message.attachments !== undefined && message.attachments.length > 0 && (
-                          <div className="mt-1.5" onClick={(event) => event.stopPropagation()}>
+                          <div className="mt-1.5">
                             <MessageAttachments
                               attachments={message.attachments}
                               actions={attachmentActionsFor(message.id)}

@@ -1,6 +1,7 @@
 /**
- * 助手页的轻量 Markdown 渲染：只渲染 parseMarkdown 产出的 React 节点，不用
- * dangerouslySetInnerHTML。链接点击不冒泡（气泡点击是朗读），新窗口打开且带 noopener。
+ * 助手页的轻量 Markdown 渲染（Carl 自己的消息气泡用）：只渲染 parseMarkdown 产出的
+ * React 节点，不用 dangerouslySetInnerHTML。链接新窗口打开且带 noopener，点击不冒泡。
+ * 主管回复气泡改用完整 Markdown（表格 / 代码高亮 / 富内容卡片 / 图片灯箱）。
  */
 import { Fragment } from 'react';
 import { parseMarkdown, type InlineNode } from '@/lib/assistant-markdown.ts';

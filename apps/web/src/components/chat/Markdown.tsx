@@ -159,7 +159,35 @@ function ChatImage({ src, alt, title, node: _node }: React.ComponentProps<'img'>
   );
 }
 
-const components = { source: (): null => null, img: ChatImage };
+/**
+ * 普通 Markdown（没有 FileLinksContext，如助手页气泡）：外链渲染成新标签打开的 `<a>`，
+ * 只放行 http(s) / mailto；其余协议不生成可点节点（harden 已把非法地址换成 [blocked] 文本）。
+ */
+function PlainMarkdownLink({
+  href,
+  children,
+  className,
+  node: _node,
+  ...props
+}: React.ComponentProps<'a'> & { node?: unknown }): React.JSX.Element {
+  const url = typeof href === 'string' ? href.trim() : '';
+  if (url === '' || !/^(https?:\/\/|mailto:)/i.test(url) || url.startsWith('//')) {
+    return <span className={className}>{children}</span>;
+  }
+  return (
+    <a
+      {...props}
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer nofollow"
+      className={cn('text-brand-ink wrap-anywhere font-medium underline', className)}
+    >
+      {children}
+    </a>
+  );
+}
+
+const components = { source: (): null => null, img: ChatImage, a: PlainMarkdownLink };
 
 /**
  * 本地路径可点（聊天页提供了 FileLinksContext 时）：

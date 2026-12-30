@@ -11,7 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { load, markRead, markAllRead } = require('../lib/inbox');
-const { buildView } = require('../lib/view');
+const { buildView, clampLimit } = require('../lib/view');
 
 // 扩展进程的白名单环境里没有 SUPERVISOR_INBOX_CONFIG；它只用于测试 / 排障。
 const CONFIG_FILE = process.env.SUPERVISOR_INBOX_CONFIG
@@ -47,23 +47,33 @@ function error(code, message) {
   return { error: { code, message: String(message).slice(0, 500) } };
 }
 
+/** 视图分页参数：args.query 里可带 `limit=<条数>`（如 "limit=20"），限制只下发最近若干条 */
+function limitFromArgs(args) {
+  const query = args && typeof args.query === 'string' ? args.query : '';
+  const match = /(?:^|[\s&])limit=(\d+)(?:$|[\s&])/.exec(query);
+  if (match === null) return undefined;
+  return clampLimit(match[1]);
+}
+
 /** 处理一次调用；输入是扩展契约里的 JSON，返回要写回 stdout 的对象 */
 function run(input) {
   const op = input && input.op;
   const context = (input && input.context) || {};
+  const args = (input && input.args) || {};
   if (op === 'view') {
     const conf = readConfig();
+    const limit = limitFromArgs(args);
     return {
       view: buildView(load(), {
         features: context.features,
         rate: conf.rate,
+        ...(limit === undefined ? {} : { limit }),
         // 手机助手据此把回复目标锁到主管会话，不再按「最近活动」猜
         targetSessionId: conf.supervisorSessionId,
       }),
     };
   }
   if (op === 'action') {
-    const args = (input && input.args) || {};
     const params = args.params || {};
     if (args.actionId === 'read-all' || params.scope === 'all') {
       const changed = markAllRead();

@@ -31,6 +31,12 @@ agent 运行时立即生效，不需要重启。之后在 trine 网页「设置 
 （`/assistant`）用它把回复目标锁到主管会话，而不是按「最近活动」猜。
 `auto_rotate.py` 每次轮换新主管会话时会同步更新这个字段。
 
+## 分页
+
+`view` 的 `args.query` 支持 `limit=<条数>`（1–200），只下发最近 N 条消息；
+section 标题里的「共 Y」与未读数仍按全部消息统计。手机助手默认 `limit=20`，
+点「加载更早消息」再扩大窗口；不带 `limit` 时保持旧行为（返回全部条目）。
+
 ## 与 claude-float 的边界
 
 - 只读 `inbox.json`；标已读时使用与 claude-float `inbox.js` **相同**的 `<file>.lock` 协议、

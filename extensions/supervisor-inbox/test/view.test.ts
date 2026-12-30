@@ -6,8 +6,12 @@ import { describe, expect, test } from 'bun:test';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const { buildView } = require('../lib/view.js') as {
-  buildView: (messages: InboxMessage[], options?: { features?: string[]; rate?: number; targetSessionId?: string }) => View;
+const { buildView, clampLimit } = require('../lib/view.js') as {
+  buildView: (
+    messages: InboxMessage[],
+    options?: { features?: string[]; rate?: number; limit?: number; targetSessionId?: string },
+  ) => View;
+  clampLimit: (limit: unknown) => number | undefined;
 };
 
 interface InboxMessage {
@@ -134,5 +138,34 @@ describe('buildView', () => {
       const none = buildView(messages, { targetSessionId: value as never });
       for (const item of none.sections[0]!.items) expect(item.sessions).toBeUndefined();
     }
+  });
+
+  test('limit：只下发最近 N 条，未读 / 总数仍按全部消息算', () => {
+    const many: InboxMessage[] = Array.from({ length: 30 }, (_, i) => ({
+      id: `m${i}`,
+      at: at + i * 1000,
+      text: `第 ${i} 条`,
+      read: i < 25,
+    }));
+    const view = buildView(many, { limit: 5, features: speakFeatures });
+    const items = view.sections[0]!.items;
+    expect(items.map((i) => i.id)).toEqual(['m29', 'm28', 'm27', 'm26', 'm25']);
+    expect(view.sections[0]!.title).toBe('未读 5 · 共 30');
+    expect(view.toolbar).toContainEqual({ id: 'read-all', label: '全部已读（5）', invoke: { params: { scope: 'all' } } });
+    // 省略 limit = 保持旧行为（全部条目）
+    expect(buildView(many, {}).sections[0]!.items).toHaveLength(30);
+    // 非法 limit 忽略
+    expect(buildView(many, { limit: 0 }).sections[0]!.items).toHaveLength(30);
+    expect(buildView(many, { limit: Number.NaN }).sections[0]!.items).toHaveLength(30);
+  });
+
+  test('clampLimit：取整并限制在 1–200', () => {
+    expect(clampLimit(5)).toBe(5);
+    expect(clampLimit('12')).toBe(12);
+    expect(clampLimit(999)).toBe(200);
+    expect(clampLimit(0)).toBeUndefined();
+    expect(clampLimit(-3)).toBeUndefined();
+    expect(clampLimit('abc')).toBeUndefined();
+    expect(clampLimit(undefined)).toBeUndefined();
   });
 });

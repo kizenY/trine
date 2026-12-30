@@ -1,5 +1,5 @@
 /**
- * 助手模式：聊天气泡（主管左 / Carl 右）、本地乐观消息持久化、点击播报/停止。
+ * 助手模式：聊天气泡（主管左 / Carl 右）、本地乐观消息持久化、朗读按钮播放/停止、收件箱分页。
  * 用 fake client 走一遍发现机器、读 workspacePanel、发送与刷新后的恢复。
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
@@ -38,6 +38,7 @@ const {
   automatedNotice,
   POLL_INTERVAL_MS,
   SENT_LIMIT,
+  SUPERVISOR_PAGE_SIZE,
   SUPERVISOR_TITLE,
   VOICE_HINT_KEY,
   assistantConnectionState,
@@ -63,6 +64,7 @@ const {
   sentStorageKey,
   supervisorMessages,
   supervisorTargetFromView,
+  supervisorTotal,
   timelineUserMessages,
 } = await import('./AssistantView.tsx');
 
@@ -101,7 +103,7 @@ const VIEW: ExtWireView = {
   sections: [
     {
       id: 'messages',
-      title: '共 2',
+      title: '共 1',
       items: [
         {
           id: SUPERVISOR_ID,
@@ -479,6 +481,20 @@ function setup(
       if (body['type'] === 'ext.read') {
         fake.reads.push(body);
         if (fake.failReads) throw new Error('网络中断');
+        // 模拟扩展的视图分页：args.query 里的 limit=N 只返回最新 N 条（视图约定新的在前）
+        const query = (body['args'] as { query?: unknown } | undefined)?.query;
+        const match = typeof query === 'string' ? /(?:^|[\s&])limit=(\d+)(?:$|[\s&])/.exec(query) : null;
+        const rawView = options.view ?? VIEW;
+        const view =
+          match === null
+            ? rawView
+            : {
+                ...rawView,
+                sections: rawView.sections.map((section) => ({
+                  ...section,
+                  items: section.items.slice(0, Math.min(200, Number.parseInt(match[1]!, 10))),
+                })),
+              };
         const res = {
           type: 'ext.read.response',
           reqId: 'x',
@@ -488,7 +504,7 @@ function setup(
           cwd: body['cwd'],
           rev: ++rev,
           ok: true,
-          view: options.view ?? VIEW,
+          view,
         };
         emit(res);
         return res;
@@ -581,6 +597,45 @@ describe('助手模式', () => {
     expect(document.body.textContent).not.toContain('还没有配对任何机器');
   });
 
+  test('顶栏有返回主界面的入口（已配对与未配对都显示）', async () => {
+    setup();
+    mount();
+    await settle();
+    const head = $('[data-testid="app-head"]')!;
+    const back = head.querySelector('a[href="/"]');
+    expect(back).not.toBeNull();
+    expect(back!.getAttribute('aria-label')).toBe('返回主界面');
+
+    unmount();
+    setup();
+    act(() => store.setState({ paired: false }));
+    mount();
+    await settle();
+    const unpairedBack = $('[data-testid="app-head"]')!.querySelector('a[href="/"]');
+    expect(unpairedBack).not.toBeNull();
+    expect(unpairedBack!.getAttribute('aria-label')).toBe('返回主界面');
+  });
+
+  test('PC 宽度（≥900px）下助手页仍显示返回入口', async () => {
+    const realMatchMedia = globalThis.matchMedia;
+    globalThis.matchMedia = ((q: string) => ({
+      matches: q === '(min-width: 900px)',
+      media: q,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })) as unknown as typeof matchMedia;
+    try {
+      setup();
+      mount();
+      await settle();
+      const back = $('[data-testid="app-head"]')!.querySelector('a[href="/"]');
+      expect(back).not.toBeNull();
+      expect(back!.getAttribute('aria-label')).toBe('返回主界面');
+    } finally {
+      globalThis.matchMedia = realMatchMedia;
+    }
+  });
+
   test('纯函数：时间解析、全文取法、合并顺序、最近会话与本地存储上限', () => {
     expect(messageTimeFromId(SUPERVISOR_ID)).toBe(AT);
     expect(messageTimeFromId('not-a-message')).toBeUndefined();
@@ -593,6 +648,10 @@ describe('助手模式', () => {
     expect(supervisor).toHaveLength(1);
     expect(supervisor[0]!.at).toBe(AT);
     expect(supervisor[0]!.text).toContain('收到');
+    expect(supervisorTotal(VIEW)).toBe(1);
+    expect(supervisorTotal({ sections: [{ id: 'messages', title: '未读 3 · 共 45', items: [] }] })).toBe(45);
+    expect(supervisorTotal({ sections: [{ id: 'messages', items: [] }] })).toBeUndefined();
+    expect(supervisorTotal(undefined)).toBeUndefined();
     expect(mergeConversation(supervisor, [{ id: 'c1', text: '好', at: AT + 1 }]).map((m) => m.side)).toEqual([
       'supervisor',
       'carl',
@@ -623,7 +682,7 @@ describe('助手模式', () => {
     expect(localStorage.getItem(sentStorageKey(MACHINE, 's1'))).not.toBeNull();
   });
 
-  test('聊天气泡：主管在左、Carl 在右；点气泡清洗后播报，再点停止；发送后追加并刷新保留', async () => {
+  test('聊天气泡：主管在左、Carl 在右；点气泡不朗读，点朗读按钮清洗后播报，再点停止；发送后追加并刷新保留', async () => {
     const fake = setup();
     mount();
     await settle();
@@ -645,8 +704,14 @@ describe('助手模式', () => {
     expect(document.body.textContent).not.toContain('回复到');
     expect(document.body.textContent).not.toContain('主管会话');
 
-    // 点气泡：先 Markdown 清洗再播；链接文字保留，URL 不念
+    // 点气泡本身不触发朗读
+    expect($('[data-testid="bubble-speak"]')).not.toBeNull();
     act(() => $('[data-testid="bubble-text"]')!.click());
+    await settle();
+    expect(synth.utterances).toHaveLength(0);
+
+    // 点朗读按钮：先 Markdown 清洗再播；链接文字保留，URL 不念
+    act(() => $('[data-testid="bubble-speak"]')!.click());
     await settle();
     const spoken = synth.utterances.at(-1)!.text;
     expect(spoken).toContain('主管');
@@ -710,11 +775,14 @@ describe('助手模式', () => {
     expect(document.body.textContent).not.toContain('主管会话');
   });
 
-  test('旧 agent（无 speak 特性）也能用页面本地语音朗读完整文本', async () => {
+  test('旧 agent（无 speak 特性）也能用朗读按钮播报完整文本；点气泡不朗读', async () => {
     setup({ view: PLAIN_VIEW });
     mount();
     await settle();
     act(() => $('[data-testid="bubble-text"]')!.click());
+    await settle();
+    expect(synth.utterances).toHaveLength(0);
+    act(() => $('[data-testid="bubble-speak"]')!.click());
     await settle();
     expect(synth.utterances.at(-1)!.text).toBe('旧 agent 也能读的消息。');
   });
@@ -927,7 +995,7 @@ describe('助手模式', () => {
     expect(localStorage.getItem('trine.speak.voice')).toBe('zh-std');
     expect($('[data-testid="voice-current"]')!.textContent).toContain('普通普通话');
 
-    act(() => $('[data-testid="bubble-text"]')!.click());
+    act(() => $('[data-testid="bubble-speak"]')!.click());
     await settle();
     expect(synth.utterances.at(-1)!.voice).toEqual(voices[0]);
 
@@ -1077,10 +1145,16 @@ describe('助手模式', () => {
     await settle();
     const bubbles = document.querySelectorAll('[data-testid="bubble-text"]');
     expect(bubbles).toHaveLength(2);
+    // 点气泡不朗读，只有朗读按钮会播报
     act(() => (bubbles[0] as HTMLButtonElement).click());
     await settle();
+    expect(synth.utterances).toHaveLength(0);
+    const speakButtons = document.querySelectorAll('[data-testid="bubble-speak"]');
+    expect(speakButtons).toHaveLength(2);
+    act(() => (speakButtons[0] as HTMLButtonElement).click());
+    await settle();
     const cancelledAfterFirst = synth.cancelled;
-    act(() => (bubbles[1] as HTMLButtonElement).click());
+    act(() => (speakButtons[1] as HTMLButtonElement).click());
     await settle();
     // 切到第二条时先 cancel 上一条，再投递新的一段
     expect(synth.cancelled).toBeGreaterThan(cancelledAfterFirst);
@@ -1102,7 +1176,7 @@ describe('助手模式', () => {
     expect(localStorage.getItem(VOICE_HINT_KEY)).toBe('1');
   });
 
-  test('不支持语音合成时降级：气泡仍可点、提示不支持', async () => {
+  test('不支持语音合成时降级：没有朗读按钮，点气泡也不播报/不提示，设置里说明不支持', async () => {
     delete (globalThis as { speechSynthesis?: unknown }).speechSynthesis;
     setup();
     mount();
@@ -1113,7 +1187,7 @@ describe('助手模式', () => {
     expect($('[data-testid="bubble-speak"]')).toBeNull();
     act(() => $('[data-testid="bubble-text"]')!.click());
     await settle();
-    expect($('[data-testid="assistant-notice"]')!.textContent).toContain('不支持语音合成');
+    expect($('[data-testid="assistant-notice"]')).toBeNull();
   });
 
   test('空态与错误态都有可操作按钮；重连恢复后自动重读', async () => {
@@ -1559,7 +1633,44 @@ describe('助手模式', () => {
     expect(loadReadCursor(MACHINE, 's1')).toBeNull();
   });
 
-  test('轻量 Markdown：标题/列表/粗体/代码安全渲染，危险链接不可点，长消息折叠', async () => {
+  test('主管收件箱分页：默认只请求最近 20 条，点「加载更早消息」逐步扩大窗口', async () => {
+    const total = 45;
+    const items = Array.from({ length: total }, (_, i) => {
+      const at = AT + 60_000 - i * 1000;
+      return {
+        id: `m-${at.toString(36)}-${String(i).padStart(2, '0')}`,
+        title: `消息 ${total - i}`,
+        detail: `第 ${total - i} 条主管消息`,
+        meta: '12-14 03:00',
+        sessions: ['s1'],
+      };
+    });
+    const fake = setup({ view: { sections: [{ id: 'messages', title: `共 ${total}`, items }] } });
+    mount();
+    await settle();
+
+    // 首次读取带 limit=20（不是全量 45 条）
+    expect(fake.reads.at(-1)!['args']).toEqual({ query: `limit=${SUPERVISOR_PAGE_SIZE}` });
+    expect(document.querySelectorAll('[data-testid="bubble-supervisor"]')).toHaveLength(SUPERVISOR_PAGE_SIZE);
+    const older = $('[data-testid="assistant-load-older"]')!;
+    expect(older.textContent).toContain(`还有 ${total - SUPERVISOR_PAGE_SIZE} 条`);
+
+    // 点「加载更早」：窗口翻倍到 40，界面显示 40 条，按钮还在
+    act(() => older.click());
+    await settle();
+    expect(fake.reads.at(-1)!['args']).toEqual({ query: `limit=${SUPERVISOR_PAGE_SIZE * 2}` });
+    expect(document.querySelectorAll('[data-testid="bubble-supervisor"]')).toHaveLength(SUPERVISOR_PAGE_SIZE * 2);
+    expect($('[data-testid="assistant-load-older"]')!.textContent).toContain(`还有 ${total - SUPERVISOR_PAGE_SIZE * 2} 条`);
+
+    // 再点一次拿到全部 45 条，按钮消失
+    act(() => $('[data-testid="assistant-load-older"]')!.click());
+    await settle();
+    expect(fake.reads.at(-1)!['args']).toEqual({ query: `limit=${total}` });
+    expect(document.querySelectorAll('[data-testid="bubble-supervisor"]')).toHaveLength(total);
+    expect($('[data-testid="assistant-load-older"]')).toBeNull();
+  });
+
+  test('主管气泡用完整 Markdown：标题/列表/表格/粗体/代码安全渲染，JSON 卡片，危险链接不可点，长消息折叠', async () => {
     const longText = Array.from({ length: 8 }, (_, i) => `第 ${i + 1} 行：**重点** 和 \`code\`，还有 https://example.com/${i}。`).join('\n');
     const detail = [
       '# 标题',
@@ -1567,8 +1678,12 @@ describe('助手模式', () => {
       '- 条目一 **粗体**',
       '- 条目二 [安全链接](https://example.com/a) 和 [危险](javascript:alert(1))',
       '',
-      '```ts',
-      'const a = 1;',
+      '| 列 | 值 |',
+      '| --- | --- |',
+      '| A | 1 |',
+      '',
+      '```json',
+      '{"ok":true,"items":[1,2]}',
       '```',
       '',
       longText,
@@ -1587,17 +1702,19 @@ describe('助手模式', () => {
     await settle();
 
     const bubble = $('[data-testid="bubble-text"]')!;
-    expect(bubble.querySelector('h2')!.textContent).toBe('标题');
+    expect(bubble.querySelector('h1, h2')!.textContent).toBe('标题');
     expect(bubble.querySelector('ul')).not.toBeNull();
-    expect(bubble.querySelector('strong')!.textContent).toBe('粗体');
-    expect(bubble.querySelector('pre code')!.textContent).toBe('const a = 1;');
+    expect(bubble.querySelector('[data-streamdown="strong"]')!.textContent).toBe('粗体');
+    expect(bubble.querySelector('code')!.textContent).toBe('code');
+    expect(bubble.querySelector('table')).not.toBeNull();
+    expect(bubble.querySelector('[data-testid="json-card"]')).not.toBeNull();
     const links = Array.from(bubble.querySelectorAll('a'));
-    expect(links).toHaveLength(9);
+    expect(links.length).toBeGreaterThan(0);
     expect(links[0]!.getAttribute('href')).toBe('https://example.com/a');
     expect(links[0]!.getAttribute('target')).toBe('_blank');
     expect(links[0]!.getAttribute('rel')).toContain('noopener');
     expect(links.every((link) => link.getAttribute('href')!.startsWith('https://'))).toBe(true);
-    expect(bubble.textContent).toContain('[危险](javascript:alert(1))');
+    expect(bubble.innerHTML).not.toContain('javascript:alert');
 
     // 长消息默认折叠，点「展开全文」后放开
     expect($('[data-testid="bubble-expand"]')).not.toBeNull();

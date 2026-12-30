@@ -10,6 +10,8 @@ const MAX_TITLE = 120;
 const MAX_SUBTITLE = 500;
 const MIN_RATE = 0.5;
 const MAX_RATE = 2;
+/** 单次视图最多返回多少条（与宿主 ExtWireSection.items 上限一致） */
+const MAX_ITEMS = 200;
 
 function pad2(n) {
   return String(n).padStart(2, '0');
@@ -26,6 +28,15 @@ function clampRate(rate) {
   const n = Number(rate);
   if (!Number.isFinite(n)) return undefined;
   return Math.min(MAX_RATE, Math.max(MIN_RATE, n));
+}
+
+/** 单页条数：整数 1–200；缺省 / 非法返回 undefined（调用方决定默认值） */
+function clampLimit(limit) {
+  const n = Number(limit);
+  if (!Number.isFinite(n)) return undefined;
+  const int = Math.trunc(n);
+  if (int < 1) return undefined;
+  return Math.min(MAX_ITEMS, int);
 }
 
 /** 条目标题取第一行；多出来的部分放 subtitle，点开看全文 */
@@ -45,9 +56,9 @@ function splitTitle(text) {
 
 /**
  * @param {Array<{id:string,at:number,text:string,read:boolean,playedAt?:number}>} messages
- * @param {{features?: string[], rate?: number, targetSessionId?: string}} options
- *   context.features、扩展配置里的语速，以及主管会话 id（每条消息都带上，
- *   手机助手据此确定回复目标）
+ * @param {{features?: string[], rate?: number, limit?: number, targetSessionId?: string}} options
+ *   context.features、扩展配置里的语速、单页最多下发多少条（limit，省略 = 全部），
+ *   以及主管会话 id（每条消息都带上，手机助手据此确定回复目标）
  */
 function buildView(messages, options = {}) {
   const features = Array.isArray(options.features) ? options.features : [];
@@ -61,7 +72,10 @@ function buildView(messages, options = {}) {
   const visible = messages.filter((m) => m.text.trim() !== '');
   const unread = visible.filter((m) => !m.read).length;
   // inbox.json 是追加顺序（旧 → 新），面板要新的在前
-  const ordered = visible.slice().reverse();
+  const allOrdered = visible.slice().reverse();
+  // limit 只截断下发的条目（最新的在前）；未读计数与标题里的总数始终按全部消息算
+  const limit = clampLimit(options.limit);
+  const ordered = limit === undefined ? allOrdered : allOrdered.slice(0, limit);
 
   const toolbar = [];
   if (canSpeak && ordered.length > 0) {
@@ -106,7 +120,7 @@ function buildView(messages, options = {}) {
     sections: [
       {
         id: 'messages',
-        title: unread > 0 ? `未读 ${unread} · 共 ${ordered.length}` : `共 ${ordered.length}`,
+        title: unread > 0 ? `未读 ${unread} · 共 ${allOrdered.length}` : `共 ${allOrdered.length}`,
         empty: '收件箱是空的。',
         items,
       },
@@ -114,4 +128,4 @@ function buildView(messages, options = {}) {
   };
 }
 
-module.exports = { MAX_TITLE, MAX_SUBTITLE, formatAt, clampRate, splitTitle, buildView };
+module.exports = { MAX_TITLE, MAX_SUBTITLE, MAX_ITEMS, formatAt, clampRate, clampLimit, splitTitle, buildView };
